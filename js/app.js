@@ -63,6 +63,7 @@ const elToastRoot = document.getElementById('toast-root');
 const elImportInput = document.getElementById('json-import-input');
 const elSingleAudioInput = document.getElementById('single-audio-input');
 const elPrintRoot = document.getElementById('print-sheet-root');
+const elYtPlayer = document.getElementById('yt-floating-player');
 
 function esc(str) {
   return String(str ?? '')
@@ -130,13 +131,91 @@ function showToast(message) {
   }, 2600);
 }
 
+function parseYouTubeUrl(rawUrl) {
+  if (!rawUrl) return null;
+  try {
+    const u = new URL(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
+    const host = u.hostname.replace(/^www\./, '').toLowerCase();
+    let videoId = '';
+
+    if (host === 'youtu.be') {
+      videoId = u.pathname.split('/').filter(Boolean)[0] || '';
+    } else if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com' || host === 'youtube-nocookie.com') {
+      if (u.pathname === '/watch') {
+        videoId = u.searchParams.get('v') || '';
+      } else {
+        const parts = u.pathname.split('/').filter(Boolean);
+        if (['embed', 'shorts', 'live', 'v'].includes(parts[0]) && parts[1]) {
+          videoId = parts[1];
+        }
+      }
+    }
+
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+
+    // Optional start timestamp (?t=90, ?t=1m30s, ?start=45)
+    let startSec = 0;
+    const tParam = u.searchParams.get('t') || u.searchParams.get('start') || '';
+    if (/^\d+s?$/.test(tParam)) {
+      startSec = parseInt(tParam, 10) || 0;
+    } else if (tParam) {
+      const m = tParam.match(/(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/i);
+      if (m) {
+        startSec = (parseInt(m[1] || '0', 10) * 3600) + (parseInt(m[2] || '0', 10) * 60) + parseInt(m[3] || '0', 10);
+      }
+    }
+
+    return { videoId, startSec };
+  } catch {
+    return null;
+  }
+}
+
+function openYouTubeEmbed({ videoId, startSec = 0, url = '', title = 'YouTube Reference' }) {
+  if (!elYtPlayer || !videoId) return;
+  const embedSrc = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?autoplay=1&rel=0${startSec > 0 ? `&start=${startSec}` : ''}`;
+  const externalUrl = url || `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+
+  elYtPlayer.classList.remove('hidden', 'collapsed');
+  elYtPlayer.innerHTML = `
+    <div class="yt-player-header">
+      <div class="yt-player-title-wrap">
+        <span class="yt-badge">▶ YT</span>
+        <span class="yt-player-title" title="${esc(title)}">${esc(title)}</span>
+      </div>
+      <div class="yt-player-actions">
+        <a class="yt-hdr-btn" href="${esc(externalUrl)}" target="_blank" rel="noopener noreferrer" title="Open on YouTube">↗</a>
+        <button type="button" class="yt-hdr-btn" data-action="toggle-yt-collapse" title="Minimize / Expand">—</button>
+        <button type="button" class="yt-hdr-btn yt-hdr-close" data-action="close-yt-embed" title="Close">✕</button>
+      </div>
+    </div>
+    <div class="yt-player-frame-wrap">
+      <iframe
+        src="${esc(embedSrc)}"
+        title="${esc(title)}"
+        frameborder="0"
+        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+        referrerpolicy="strict-origin-when-cross-origin"
+        allowfullscreen></iframe>
+    </div>
+  `;
+}
+
+function closeYouTubeEmbed() {
+  if (!elYtPlayer) return;
+  elYtPlayer.classList.add('hidden');
+  elYtPlayer.classList.remove('collapsed');
+  elYtPlayer.innerHTML = '';
+}
+
 function getLinkMeta(url, label) {
   const lower = (url || '').toLowerCase();
   let tag = 'LINK';
   let kindClass = 'link-chip-default';
   let defaultLabel = 'Audio Link';
+  const youtube = parseYouTubeUrl(url);
 
-  if (lower.includes('youtube.com') || lower.includes('youtu.be')) {
+  if (youtube || lower.includes('youtube.com') || lower.includes('youtu.be')) {
     tag = 'YT';
     kindClass = 'link-chip-youtube';
     defaultLabel = 'YouTube';
@@ -165,6 +244,7 @@ function getLinkMeta(url, label) {
   return {
     tag,
     kindClass,
+    youtube,
     displayLabel: (label || '').trim() || defaultLabel,
   };
 }
@@ -940,6 +1020,24 @@ function renderCanvas(t, computed) {
                                 ${links
                                   .map((lnk) => {
                                     const lm = getLinkMeta(lnk.url, lnk.label);
+                                    if (lm.youtube) {
+                                      return `
+                                        <span class="link-chip ${lm.kindClass}">
+                                          <button type="button" class="link-yt-play-btn"
+                                                  data-action="open-yt-embed"
+                                                  data-yt-id="${esc(lm.youtube.videoId)}"
+                                                  data-yt-start="${lm.youtube.startSec || 0}"
+                                                  data-yt-url="${esc(lnk.url)}"
+                                                  data-yt-title="${esc(song.title)} — ${esc(lm.displayLabel)}"
+                                                  title="Play YouTube in-app: ${esc(lnk.url)}">
+                                            <span class="link-tag-pill">▶ ${lm.tag}</span>
+                                            <span>${esc(lm.displayLabel)}</span>
+                                          </button>
+                                          <a class="link-ext-btn" href="${esc(lnk.url)}" target="_blank" rel="noopener noreferrer" title="${esc(t('openLink'))}">↗</a>
+                                          ${!isShowMode ? `<button class="chip-remove" data-action="remove-song-link" data-song-id="${esc(song.id)}" data-link-id="${esc(lnk.id)}">×</button>` : ''}
+                                        </span>
+                                      `;
+                                    }
                                     return `
                                       <span class="link-chip ${lm.kindClass}">
                                         <a href="${esc(lnk.url)}" target="_blank" rel="noopener noreferrer" title="${esc(t('openLink'))}: ${esc(lnk.url)}">
@@ -3237,6 +3335,20 @@ document.addEventListener('click', async (e) => {
         const input = elCanvas.querySelector('.link-popover input[name="url"]');
         if (input) input.focus();
       }, 0);
+      break;
+    case 'open-yt-embed':
+      openYouTubeEmbed({
+        videoId: btn.dataset.ytId,
+        startSec: Number(btn.dataset.ytStart) || 0,
+        url: btn.dataset.ytUrl || '',
+        title: btn.dataset.ytTitle || 'YouTube Reference',
+      });
+      break;
+    case 'toggle-yt-collapse':
+      if (elYtPlayer) elYtPlayer.classList.toggle('collapsed');
+      break;
+    case 'close-yt-embed':
+      closeYouTubeEmbed();
       break;
     case 'remove-song-link':
       store.removeLinkFromSong(btn.dataset.songId, btn.dataset.linkId);

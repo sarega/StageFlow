@@ -29,7 +29,20 @@
 - **Project Quick-Switcher & Project Manager:** สลับโปรเจกต์จากแถบด้านบนได้ทันที บันทึกอัตโนมัติใน IndexedDB พร้อม Save/Open ไฟล์ `.json`
 - **2 ภาษา (TH / EN)** + **Light / Dark Theme** + **Undo / Redo**
 
-## วิธีเปิดใช้งานในเครื่อง (Local Preview)
+## วิธีเปิดใช้งานในเครื่อง (Local Preview / PWA / Mac Desktop App)
+
+### 1. ติดตั้งเป็น Mac App ผ่านเบราว์เซอร์ (PWA — Offline 100%)
+- เปิด https://sarega.github.io/StageFlow/ บน **Chrome** หรือ **Edge** → กดไอคอน **Install StageFlow** บนแถบ Address Bar เพื่อติดตั้งไว้บน Dock / Launchpad
+
+### 2. Build เป็น Native macOS App ด้วย Tauri v2 (`.app` / `.dmg`)
+```bash
+npm install
+npm run tauri:dev    # เปิดทดสอบโหมดพัฒนา
+npm run tauri:build  # สร้าง StageFlow.app และ StageFlow_2.0.0_aarch64.dmg
+```
+- ในเวอร์ชัน Tauri บน Mac ระบบใช้ **Native macOS Folder Picker** จำโฟลเดอร์ไฟล์เพลง Backing Track ถาวร (ไม่ต้องกดอนุญาตใหม่ทุกครั้งที่เปิดแอป)
+
+### 3. เปิดดูผ่าน Local Web Server
 ```bash
 python3 -m http.server 8080
 ```

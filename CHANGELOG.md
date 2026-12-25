@@ -25,6 +25,10 @@ All notable changes to **StageFlow — Concert Run-of-Show Organizer & Live Cue 
   - Zero-dependency inline SVG icon system
   - Canvas search bar with instant clear button
   - Scoped rendering (`emit(scopes)`) and O(1) song lookup index for smooth editing on 50+ song concerts
+- **App Icon, Offline PWA & Tauri v2 macOS Desktop App (`icons/`, `manifest.webmanifest`, `sw.js`, `src-tauri/`)**
+  - Custom StageFlow app icon (`favicon.svg`, `icon-512.png`, `apple-touch-icon.png`, macOS `.icns`)
+  - Offline Service Worker (`sw.js`) + PWA manifest for standalone installation on Mac/Windows/iPad
+  - Native macOS Tauri v2 desktop bundle (`StageFlow.app` & `.dmg`) with permanent local Backing Track folder access via Rust commands (`pick_audio_folder`, `scan_audio_folder`) and `asset://` direct streaming
 
 ## [1.0.4] - 2026-12-25
 ### Changed

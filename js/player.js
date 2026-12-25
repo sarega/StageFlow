@@ -11,10 +11,15 @@ import { normalizeSongEq } from './store.js';
 
 const AUDIO_EXT_RE = /\.(wav|mp3|m4a|aac|ogg|flac|webm|aiff?)$/i;
 const FOLDER_KEY = 'audioFolderHandle';
+const TAURI_FOLDER_KEY = 'tauriAudioFolder';
 const GO_DEBOUNCE_MS = 600;
 
+export function isTauriRuntime() {
+  return typeof window !== 'undefined' && Boolean(window.__TAURI__?.core?.invoke);
+}
+
 export function isFolderPickerSupported() {
-  return typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function';
+  return isTauriRuntime() || (typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function');
 }
 
 export function isOutputDeviceSelectionSupported() {
@@ -148,11 +153,12 @@ export class LiveAudioPlayer {
     this._graphReady = false;
     this._graphFailed = false;
 
-    // Linked local folder state (File System Access API)
+    // Linked local folder state (File System Access API or Tauri Native FS)
     this.folderHandle = null;
+    this.tauriFolderPath = '';
     this.folderName = '';
     this.folderPermission = 'none'; // none | prompt | granted
-    this.folderFiles = new Map(); // relPath -> FileSystemFileHandle
+    this.folderFiles = new Map(); // relPath -> FileSystemFileHandle | fullPathString
 
     // Lightweight metadata for single-file blobs in IndexedDB (never holds blobs in RAM)
     this.blobMeta = new Map();
@@ -528,6 +534,20 @@ export class LiveAudioPlayer {
 
   async init() {
     await this.refreshBlobMeta();
+
+    if (isTauriRuntime()) {
+      const savedTauri = await dbGetSetting(TAURI_FOLDER_KEY);
+      if (savedTauri && savedTauri.path) {
+        this.tauriFolderPath = savedTauri.path;
+        this.folderName = savedTauri.name || savedTauri.path.split('/').pop() || 'Local Folder';
+        this.folderPermission = 'granted';
+        await this._scanFolder();
+      }
+      this.ensureStandby();
+      this.emit('structural');
+      return;
+    }
+
     const savedHandle = await dbGetSetting(FOLDER_KEY);
     if (savedHandle) {
       this.folderHandle = savedHandle;
@@ -558,6 +578,24 @@ export class LiveAudioPlayer {
     if (!isFolderPickerSupported()) {
       throw new Error('FOLDER_UNSUPPORTED');
     }
+
+    if (isTauriRuntime()) {
+      const picked = await window.__TAURI__.core.invoke('pick_audio_folder');
+      if (!picked || !picked.path) {
+        const err = new Error('User cancelled');
+        err.name = 'AbortError';
+        throw err;
+      }
+      this.tauriFolderPath = picked.path;
+      this.folderName = picked.name || 'Local Folder';
+      this.folderPermission = 'granted';
+      await dbPutSetting(TAURI_FOLDER_KEY, { path: picked.path, name: this.folderName });
+      await this._scanFolder();
+      this._preloadStandby();
+      this.emit('structural');
+      return this.folderFiles.size;
+    }
+
     const handle = await window.showDirectoryPicker({ mode: 'read' });
     this.folderHandle = handle;
     this.folderName = handle.name || 'Local Folder';
@@ -570,6 +608,13 @@ export class LiveAudioPlayer {
   }
 
   async reconnectLocalFolder() {
+    if (isTauriRuntime() && this.tauriFolderPath) {
+      this.folderPermission = 'granted';
+      await this._scanFolder();
+      this._preloadStandby();
+      this.emit('structural');
+      return true;
+    }
     if (!this.folderHandle) return false;
     const perm = await this.folderHandle.requestPermission({ mode: 'read' });
     this.folderPermission = perm;
@@ -585,15 +630,33 @@ export class LiveAudioPlayer {
 
   async unlinkLocalFolder() {
     this.folderHandle = null;
+    this.tauriFolderPath = '';
     this.folderName = '';
     this.folderPermission = 'none';
     this.folderFiles.clear();
     await dbDeleteSetting(FOLDER_KEY);
+    await dbDeleteSetting(TAURI_FOLDER_KEY);
     this.emit('structural');
   }
 
   async _scanFolder() {
     this.folderFiles.clear();
+
+    if (isTauriRuntime()) {
+      if (!this.tauriFolderPath) return;
+      try {
+        const entries = await window.__TAURI__.core.invoke('scan_audio_folder', {
+          folderPath: this.tauriFolderPath,
+        });
+        for (const entry of entries || []) {
+          this.folderFiles.set(entry.rel_path, entry.full_path);
+        }
+      } catch {
+        this.folderPermission = 'prompt';
+      }
+      return;
+    }
+
     if (!this.folderHandle) return;
     const scanDir = async (dirHandle, prefix, depth) => {
       if (depth > 3) return;
@@ -724,14 +787,14 @@ export class LiveAudioPlayer {
       const song = songs[i];
       if (onProgress) onProgress(i + 1, songs.length, song.title);
       try {
-        const blob = await this._resolveAudioBlobForSong(song);
-        if (!blob) continue;
-        const url = URL.createObjectURL(blob);
+        const src = await this._resolveAudioSrcForSong(song);
+        if (!src) continue;
+        const { url, isObjectUrl } = src;
         const dur = await new Promise((resolve) => {
           const cleanup = () => {
             probe.onloadedmetadata = null;
             probe.onerror = null;
-            URL.revokeObjectURL(url);
+            if (isObjectUrl) URL.revokeObjectURL(url);
           };
           const timer = setTimeout(() => {
             cleanup();
@@ -846,14 +909,23 @@ export class LiveAudioPlayer {
     return { playable: false, source: 'none', fileName: '' };
   }
 
-  async _resolveAudioBlobForSong(song) {
+  async _resolveAudioSrcForSong(song) {
     if (song.audioFileName && this.folderFiles.has(song.audioFileName)) {
-      const handle = this.folderFiles.get(song.audioFileName);
-      return await handle.getFile();
+      const entry = this.folderFiles.get(song.audioFileName);
+      if (typeof entry === 'string' && isTauriRuntime()) {
+        return {
+          url: window.__TAURI__.core.convertFileSrc(entry),
+          isObjectUrl: false,
+        };
+      }
+      if (entry && typeof entry.getFile === 'function') {
+        const file = await entry.getFile();
+        return { url: URL.createObjectURL(file), isObjectUrl: true };
+      }
     }
     const record = await dbGetAudioBlob(song.id);
     if (record && record.blob) {
-      return record.blob;
+      return { url: URL.createObjectURL(record.blob), isObjectUrl: true };
     }
     return null;
   }
@@ -890,13 +962,14 @@ export class LiveAudioPlayer {
     }
 
     try {
-      const fileOrBlob = await this._resolveAudioBlobForSong(song);
-      if (token !== this._preloadToken || !fileOrBlob) return;
+      const src = await this._resolveAudioSrcForSong(song);
+      if (token !== this._preloadToken || !src) return;
       this._revokeDeckUrl(deck);
-      deck.objectUrl = URL.createObjectURL(fileOrBlob);
+      deck.objectUrl = src.url;
       deck.preloadedSongId = song.id;
       deck.preloadedFileKey = fileKey;
       deck.audio.pause();
+      deck.audio.crossOrigin = src.isObjectUrl ? null : 'anonymous';
       deck.audio.src = deck.objectUrl;
       deck.audio.load();
       this.state.standbyPreloaded = true;
@@ -1052,12 +1125,13 @@ export class LiveAudioPlayer {
           }
           readyToPlay = true;
         } else {
-          const fileOrBlob = await this._resolveAudioBlobForSong(song);
-          if (fileOrBlob && targetDeck.audio) {
+          const src = await this._resolveAudioSrcForSong(song);
+          if (src && targetDeck.audio) {
             this._revokeDeckUrl(targetDeck);
-            targetDeck.objectUrl = URL.createObjectURL(fileOrBlob);
+            targetDeck.objectUrl = src.url;
             targetDeck.preloadedSongId = song.id;
             targetDeck.preloadedFileKey = `${song.id}|${audioStatus.source}|${audioStatus.fileName}`;
+            targetDeck.audio.crossOrigin = src.isObjectUrl ? null : 'anonymous';
             targetDeck.audio.src = targetDeck.objectUrl;
             readyToPlay = true;
           }
@@ -1363,7 +1437,9 @@ export class LiveAudioPlayer {
 
   _revokeDeckUrl(deck) {
     if (deck?.objectUrl) {
-      URL.revokeObjectURL(deck.objectUrl);
+      if (deck.objectUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(deck.objectUrl);
+      }
       deck.objectUrl = null;
     }
   }

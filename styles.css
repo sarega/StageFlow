@@ -1943,11 +1943,32 @@ button {
   }
 }
 
-/* ---- Print / PDF Cue Sheet (Landscape Table) ---- */
+/* ---- Print / PDF Cue Sheet (Always Clean White Paper, Landscape Table) ---- */
 @media print {
   @page {
     size: landscape;
     margin: 10mm;
+  }
+
+  :root,
+  html,
+  html[data-theme="dark"],
+  [data-theme="dark"] {
+    color-scheme: light !important;
+    --bg-app: #ffffff !important;
+    --bg-surface: #ffffff !important;
+    --bg-subtle: #f8fafc !important;
+    --bg-hover: #f1f5f9 !important;
+    --bg-selected: #ffffff !important;
+    --bg-mc: #fffbeb !important;
+    --bg-break: #f3f4f6 !important;
+    --border: #cbd5e1 !important;
+    --border-strong: #94a3b8 !important;
+    --text-primary: #111827 !important;
+    --text-secondary: #374151 !important;
+    --text-muted: #4b5563 !important;
+    --accent: #3730a3 !important;
+    --accent-soft: #eef2ff !important;
   }
 
   * {
@@ -1958,10 +1979,15 @@ button {
   html, body, .app-shell, .workspace, .canvas-pane, .table-scroll-wrap {
     height: auto !important;
     overflow: visible !important;
-    background: #fff !important;
-    color: #000 !important;
+    background: #ffffff !important;
+    color: #111827 !important;
     border: none !important;
     box-shadow: none !important;
+  }
+
+  .app-shell.has-player .canvas-pane,
+  .canvas-pane {
+    padding: 0 !important;
   }
 
   .no-print {
@@ -1972,17 +1998,16 @@ button {
     display: block !important;
     margin-bottom: 12px;
     padding-bottom: 8px;
-    border-bottom: 2px solid #111;
-  }
-
-  .canvas-pane {
-    padding: 0 !important;
+    border-bottom: 2px solid #111827;
+    color: #111827 !important;
   }
 
   .cue-table {
     min-width: 0 !important;
     width: 100% !important;
     font-size: 11px !important;
+    background: #ffffff !important;
+    color: #111827 !important;
   }
 
   .cue-table thead {
@@ -1992,7 +2017,7 @@ button {
   .cue-table thead th {
     position: static !important;
     background: #f1f5f9 !important;
-    color: #111 !important;
+    color: #111827 !important;
     border: 1px solid #94a3b8 !important;
     padding: 6px 6px !important;
   }
@@ -2002,20 +2027,94 @@ button {
     page-break-inside: avoid;
   }
 
+  .cue-row,
+  .cue-row.selected,
+  .cue-row.is-on-air,
+  .cue-row.is-standby {
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+
+  .cue-row.type-mc {
+    background: #fffbeb !important;
+  }
+
+  .cue-row.type-break {
+    background: #f3f4f6 !important;
+  }
+
   .cue-row td {
     border: 1px solid #cbd5e1 !important;
     padding: 5px 6px !important;
+    color: #111827 !important;
   }
 
   .section-row td {
+    background: #f1f5f9 !important;
+    color: #111827 !important;
     border: 1px solid #94a3b8 !important;
+    border-left: 5px solid var(--sec-color, #3730a3) !important;
     padding: 6px 8px !important;
   }
 
-  .cue-title-input, .cue-notes-input, .cue-duration-input, .section-title-input {
+  .cue-title-input,
+  .cue-notes-input,
+  .cue-duration-input,
+  .section-title-input {
     border: none !important;
     background: transparent !important;
+    color: #111827 !important;
     padding: 0 !important;
     font-size: inherit !important;
+  }
+
+  .cue-clock,
+  .section-meta {
+    color: #374151 !important;
+  }
+
+  .cue-number {
+    background: #eef2ff !important;
+    color: #3730a3 !important;
+    border: 1px solid #c7d2fe !important;
+  }
+
+  .cue-number.mc-num {
+    background: #fef3c7 !important;
+    color: #92400e !important;
+    border: 1px solid #fcd34d !important;
+  }
+
+  .cue-number.break-num {
+    background: #e5e7eb !important;
+    color: #374151 !important;
+    border: 1px solid #d1d5db !important;
+  }
+
+  .chip,
+  .chip-artist,
+  .chip-musician,
+  .chip-spec,
+  .link-chip,
+  .link-chip-youtube,
+  .link-chip-cloud,
+  .audio-chip,
+  .audio-chip.playing,
+  .audio-chip.warn {
+    background: #ffffff !important;
+    color: #111827 !important;
+    border: 1px solid #94a3b8 !important;
+  }
+
+  .chip-spec {
+    border-left: 3px solid var(--chip-color, #475569) !important;
+  }
+
+  .chip-artist {
+    border-left: 3px solid var(--chip-color, #4f46e5) !important;
+  }
+
+  .chip-musician {
+    border-left: 3px solid var(--chip-color, #0284c7) !important;
   }
 }

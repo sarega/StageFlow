@@ -7,7 +7,7 @@ import {
   dbGetSetting,
   dbDeleteSetting,
 } from './db.js';
-import { normalizeSongEq } from './store.js';
+import { normalizeSongEq, normalizeSongTune, getTunePlaybackRate } from './store.js';
 import { isAiffFileName, isAiffArrayBuffer, aiffBufferToWavBlob } from './aiffToWav.js';
 
 const AUDIO_EXT_RE = /\.(wav|mp3|m4a|aac|ogg|flac|webm|aiff?)$/i;
@@ -345,6 +345,29 @@ export class LiveAudioPlayer {
     this.store.updateSongEq(songId, clean, { recordHistory: false });
     if (this.state.activeSongId === songId && this._graphReady) {
       this._applyEqToDeck(this.activeDeck, clean);
+    }
+    this.emit('eq');
+  }
+
+  _applyTuneToDeck(deck, tuneObj) {
+    if (!deck?.audio) return;
+    const rate = getTunePlaybackRate(tuneObj);
+    try {
+      // Disable pitch preservation (varispeed resampling) for zero-artifact intonation & pitch tuning
+      if ('preservesPitch' in deck.audio) deck.audio.preservesPitch = false;
+      if ('webkitPreservesPitch' in deck.audio) deck.audio.webkitPreservesPitch = false;
+      if ('mozPreservesPitch' in deck.audio) deck.audio.mozPreservesPitch = false;
+      deck.audio.playbackRate = rate;
+    } catch {
+      // ignore unsupported platform error
+    }
+  }
+
+  setSongTune(songId, tuneObj) {
+    const clean = normalizeSongTune(tuneObj);
+    this.store.updateSongTune(songId, clean, { recordHistory: false });
+    if (this.state.activeSongId === songId && this.activeDeck?.audio) {
+      this._applyTuneToDeck(this.activeDeck, clean);
     }
     this.emit('eq');
   }
@@ -1168,6 +1191,7 @@ export class LiveAudioPlayer {
           this._ensureAudioGraph();
           await this._resumeContext();
           this._applyEqToDeck(targetDeck, song.audioEq);
+          this._applyTuneToDeck(targetDeck, song.audioTune);
           this.state.hasAudio = true;
           this.state.currentTime = 0;
           this.state.duration =

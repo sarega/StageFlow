@@ -124,6 +124,80 @@ export function hasActiveEqModification(eq) {
   return eq.bands.some((b) => b.type === 'highpass' || b.type === 'lowpass' || Math.abs(Number(b.gain) || 0) >= 0.1);
 }
 
+// ---- Pitch & Concert Tuning (A4 Reference Calibration + Transpose + Fine Cents) ----
+
+export const TUNE_PRESETS = [
+  { key: 'std440',     labelTh: '440 ปกติ',       labelEn: '440 Standard', sourceA4: 440, targetA4: 440, semitones: 0, cents: 0, enabled: false },
+  { key: '442to440',   labelTh: '442 → 440 Hz',   labelEn: '442 → 440 Hz', sourceA4: 442, targetA4: 440, semitones: 0, cents: 0, enabled: true },
+  { key: '440to442',   labelTh: '440 → 442 Hz',   labelEn: '440 → 442 Hz', sourceA4: 440, targetA4: 442, semitones: 0, cents: 0, enabled: true },
+  { key: '441to440',   labelTh: '441 → 440 Hz',   labelEn: '441 → 440 Hz', sourceA4: 441, targetA4: 440, semitones: 0, cents: 0, enabled: true },
+  { key: '440to441',   labelTh: '440 → 441 Hz',   labelEn: '440 → 441 Hz', sourceA4: 440, targetA4: 441, semitones: 0, cents: 0, enabled: true },
+  { key: '443to440',   labelTh: '443 → 440 Hz',   labelEn: '443 → 440 Hz', sourceA4: 443, targetA4: 440, semitones: 0, cents: 0, enabled: true },
+  { key: '440to432',   labelTh: '440 → 432 Hz',   labelEn: '440 → 432 Hz', sourceA4: 440, targetA4: 432, semitones: 0, cents: 0, enabled: true },
+];
+
+export function createDefaultTune() {
+  return {
+    enabled: false,
+    sourceA4: 440,
+    targetA4: 440,
+    semitones: 0,
+    cents: 0,
+  };
+}
+
+export function normalizeSongTune(tune) {
+  const def = createDefaultTune();
+  if (!tune || typeof tune !== 'object') return def;
+  const clamp = (v, min, max, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  };
+  return {
+    enabled: Boolean(tune.enabled),
+    sourceA4: clamp(tune.sourceA4, 415, 466, 440),
+    targetA4: clamp(tune.targetA4, 415, 466, 440),
+    semitones: Math.round(clamp(tune.semitones, -6, 6, 0)),
+    cents: Math.round(clamp(tune.cents, -50, 50, 0) * 10) / 10,
+  };
+}
+
+export function getTotalTuneCents(tuneObj) {
+  const t = normalizeSongTune(tuneObj);
+  if (!t.enabled) return 0;
+  const a4Cents =
+    t.sourceA4 > 0 && t.targetA4 > 0 && t.sourceA4 !== t.targetA4
+      ? 1200 * Math.log2(t.targetA4 / t.sourceA4)
+      : 0;
+  return t.semitones * 100 + t.cents + a4Cents;
+}
+
+export function getTunePlaybackRate(tuneObj) {
+  const totalCents = getTotalTuneCents(tuneObj);
+  if (Math.abs(totalCents) < 0.01) return 1.0;
+  return Math.max(0.5, Math.min(2.0, Math.pow(2, totalCents / 1200)));
+}
+
+export function hasActiveTuneModification(tuneObj) {
+  return Math.abs(getTotalTuneCents(tuneObj)) >= 0.05;
+}
+
+export function formatTuneBadge(tuneObj) {
+  const t = normalizeSongTune(tuneObj);
+  if (!t.enabled || !hasActiveTuneModification(t)) return '';
+  const parts = [];
+  if (t.sourceA4 !== t.targetA4) {
+    parts.push(`${t.sourceA4}→${t.targetA4}Hz`);
+  }
+  if (t.semitones !== 0) {
+    parts.push(`${t.semitones > 0 ? '+' : ''}${t.semitones}st`);
+  }
+  if (Math.abs(t.cents) >= 0.1) {
+    parts.push(`${t.cents > 0 ? '+' : ''}${t.cents}ct`);
+  }
+  return parts.join(' ');
+}
+
 export const LANDSCAPE_RECOMMENDED_COLS = {
   no: true,
   title: true,
@@ -759,6 +833,11 @@ export class ConcertStore {
   updateSongEq(songId, eq, { recordHistory = false } = {}) {
     const cleanEq = normalizeSongEq(eq);
     this.updateSong(songId, { audioEq: cleanEq }, { recordHistory, scopes: ['canvas'] });
+  }
+
+  updateSongTune(songId, tune, { recordHistory = false } = {}) {
+    const cleanTune = normalizeSongTune(tune);
+    this.updateSong(songId, { audioTune: cleanTune }, { recordHistory, scopes: ['canvas'] });
   }
 
   assignTagToSong(songId, category, assetId) {

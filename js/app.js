@@ -4,10 +4,17 @@ import {
   PALETTE,
   EQ_BAND_DEFAULTS,
   EQ_PRESETS,
+  TUNE_PRESETS,
   PORTRAIT_RECOMMENDED_COLS,
   LANDSCAPE_RECOMMENDED_COLS,
   normalizeSongEq,
   hasActiveEqModification,
+  createDefaultTune,
+  normalizeSongTune,
+  getTotalTuneCents,
+  getTunePlaybackRate,
+  hasActiveTuneModification,
+  formatTuneBadge,
   parseDurationToSec,
   formatSecToMMSS,
   formatSecToHuman,
@@ -869,9 +876,11 @@ function renderCanvas(t, computed) {
                     (player.state.status === 'playing' || player.state.status === 'fading');
 
                   const eqActive = hasActiveEqModification(song.audioEq);
+                  const tuneBadge = formatTuneBadge(song.audioTune);
                   const volPct = Math.round((song.audioVolume ?? 1) * 100);
-                  const hasCustomDsp = eqActive || volPct !== 100;
+                  const hasCustomDsp = eqActive || Boolean(tuneBadge) || volPct !== 100;
                   const dspLabel = [
+                    tuneBadge,
                     eqActive ? 'EQ' : '',
                     volPct !== 100 ? `${volPct}%` : '',
                   ]
@@ -1883,6 +1892,7 @@ function openEqModal(songId) {
   openEqSongId = songId;
   const t = createTranslator(store.ui.lang);
   const eq = normalizeSongEq(song.audioEq);
+  const tune = normalizeSongTune(song.audioTune);
   const vol = song.audioVolume ?? 1.0;
   const audioStatus = player.getSongAudioStatus(song);
   const isThisPlaying =
@@ -1945,6 +1955,58 @@ function openEqModal(songId) {
             <input type="range" class="eq-range" id="eq-track-vol" min="0" max="1.5" step="0.01" value="${vol.toFixed(2)}" />
             <button type="button" class="btn btn-sm" id="eq-vol-reset">100%</button>
           </div>
+        </div>
+
+        <!-- Pitch & Concert Tuning (A4 Calibration + Semitones + Fine Cents) -->
+        <div class="tune-panel">
+          <div class="tune-header-row">
+            <label class="eq-bypass-toggle">
+              <input type="checkbox" id="tune-enabled-cb" ${tune.enabled ? 'checked' : ''} />
+              <span>${esc(t('tuneSectionTitle'))}</span>
+            </label>
+            <div class="tune-readout-wrap">
+              <strong id="tune-summary-readout" class="tune-readout"></strong>
+              <button type="button" class="btn btn-sm" id="tune-reset-btn">${esc(t('tuneResetBtn'))}</button>
+            </div>
+          </div>
+
+          <div class="eq-presets-row" style="margin-top:6px;">
+            ${TUNE_PRESETS.map(
+              (p) =>
+                `<button type="button" class="btn btn-sm btn-ghost tune-preset-btn" data-tune-preset="${esc(p.key)}">${esc(store.ui.lang === 'th' ? p.labelTh : p.labelEn)}</button>`
+            ).join('')}
+          </div>
+
+          <div class="tune-controls-grid">
+            <div class="tune-ctrl-box">
+              <label class="tune-ctrl-label">${esc(t('tuneSourceA4Label'))} → ${esc(t('tuneTargetA4Label'))}</label>
+              <div class="tune-a4-row">
+                <input type="number" class="input tune-hz-input" id="tune-source-a4" min="415" max="466" step="0.5" value="${tune.sourceA4}" />
+                <span class="tune-arrow">→</span>
+                <input type="number" class="input tune-hz-input" id="tune-target-a4" min="415" max="466" step="0.5" value="${tune.targetA4}" />
+                <span class="tune-unit">Hz</span>
+              </div>
+            </div>
+
+            <div class="tune-ctrl-box">
+              <label class="tune-ctrl-label">${esc(t('tuneTransposeLabel'))}: <strong id="tune-semi-val">${tune.semitones > 0 ? '+' : ''}${tune.semitones} st</strong></label>
+              <div class="tune-semi-row">
+                <button type="button" class="btn btn-sm" id="tune-semi-down">−1</button>
+                <input type="range" class="eq-range" id="tune-semi-slider" min="-6" max="6" step="1" value="${tune.semitones}" />
+                <button type="button" class="btn btn-sm" id="tune-semi-up">+1</button>
+              </div>
+            </div>
+
+            <div class="tune-ctrl-box">
+              <label class="tune-ctrl-label">${esc(t('tuneFineCentsLabel'))}: <strong id="tune-cents-val">${tune.cents > 0 ? '+' : ''}${tune.cents.toFixed(1)} ct</strong></label>
+              <div class="tune-semi-row">
+                <input type="range" class="eq-range" id="tune-cents-slider" min="-50" max="50" step="0.5" value="${tune.cents}" />
+                <button type="button" class="btn btn-sm" id="tune-cents-zero">0</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="tune-note">${esc(t('tuneVarispeedNote'))}</div>
         </div>
 
         <!-- EQ Master Controls & Presets -->
@@ -2080,6 +2142,110 @@ function openEqModal(songId) {
   document.getElementById('eq-enabled-cb').addEventListener('change', (e) => {
     localEq.enabled = e.target.checked;
     commitEq();
+  });
+
+  // ---- Pitch & Concert Tuning Controls ----
+  let localTune = normalizeSongTune(song.audioTune);
+  const elTuneEnabled = document.getElementById('tune-enabled-cb');
+  const elTuneSummary = document.getElementById('tune-summary-readout');
+  const elTuneSourceA4 = document.getElementById('tune-source-a4');
+  const elTuneTargetA4 = document.getElementById('tune-target-a4');
+  const elTuneSemiSlider = document.getElementById('tune-semi-slider');
+  const elTuneSemiVal = document.getElementById('tune-semi-val');
+  const elTuneCentsSlider = document.getElementById('tune-cents-slider');
+  const elTuneCentsVal = document.getElementById('tune-cents-val');
+
+  const syncTuneUI = () => {
+    elTuneEnabled.checked = localTune.enabled;
+    elTuneSourceA4.value = localTune.sourceA4;
+    elTuneTargetA4.value = localTune.targetA4;
+    elTuneSemiSlider.value = localTune.semitones;
+    elTuneSemiVal.textContent = `${localTune.semitones > 0 ? '+' : ''}${localTune.semitones} st`;
+    elTuneCentsSlider.value = localTune.cents;
+    elTuneCentsVal.textContent = `${localTune.cents > 0 ? '+' : ''}${localTune.cents.toFixed(1)} ct`;
+
+    const totalCents = getTotalTuneCents(localTune);
+    const rate = getTunePlaybackRate(localTune);
+    const speedPct = (rate * 100).toFixed(2);
+    if (!localTune.enabled || Math.abs(totalCents) < 0.05) {
+      elTuneSummary.textContent = `0.0 ct • 100.00%`;
+      elTuneSummary.classList.remove('active');
+    } else {
+      elTuneSummary.textContent = `${totalCents > 0 ? '+' : ''}${totalCents.toFixed(1)} ct • ${speedPct}%`;
+      elTuneSummary.classList.add('active');
+    }
+  };
+
+  const commitTune = () => {
+    syncTuneUI();
+    player.setSongTune(song.id, localTune);
+  };
+
+  syncTuneUI();
+
+  elTuneEnabled.addEventListener('change', (e) => {
+    localTune.enabled = e.target.checked;
+    commitTune();
+  });
+
+  const onA4Change = () => {
+    const src = Number(elTuneSourceA4.value);
+    const tgt = Number(elTuneTargetA4.value);
+    if (Number.isFinite(src) && src >= 415 && src <= 466) localTune.sourceA4 = src;
+    if (Number.isFinite(tgt) && tgt >= 415 && tgt <= 466) localTune.targetA4 = tgt;
+    if (localTune.sourceA4 !== localTune.targetA4) localTune.enabled = true;
+    commitTune();
+  };
+  elTuneSourceA4.addEventListener('change', onA4Change);
+  elTuneTargetA4.addEventListener('change', onA4Change);
+
+  elTuneSemiSlider.addEventListener('input', (e) => {
+    localTune.semitones = Math.round(Number(e.target.value));
+    if (localTune.semitones !== 0) localTune.enabled = true;
+    commitTune();
+  });
+
+  document.getElementById('tune-semi-down').addEventListener('click', () => {
+    localTune.semitones = Math.max(-6, localTune.semitones - 1);
+    if (localTune.semitones !== 0) localTune.enabled = true;
+    commitTune();
+  });
+
+  document.getElementById('tune-semi-up').addEventListener('click', () => {
+    localTune.semitones = Math.min(6, localTune.semitones + 1);
+    if (localTune.semitones !== 0) localTune.enabled = true;
+    commitTune();
+  });
+
+  elTuneCentsSlider.addEventListener('input', (e) => {
+    localTune.cents = Number(e.target.value);
+    if (Math.abs(localTune.cents) >= 0.1) localTune.enabled = true;
+    commitTune();
+  });
+
+  document.getElementById('tune-cents-zero').addEventListener('click', () => {
+    localTune.cents = 0;
+    commitTune();
+  });
+
+  elModalRoot.querySelectorAll('[data-tune-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const p = TUNE_PRESETS.find((x) => x.key === btn.dataset.tunePreset);
+      if (!p) return;
+      localTune = {
+        enabled: p.enabled,
+        sourceA4: p.sourceA4,
+        targetA4: p.targetA4,
+        semitones: p.semitones,
+        cents: p.cents,
+      };
+      commitTune();
+    });
+  });
+
+  document.getElementById('tune-reset-btn').addEventListener('click', () => {
+    localTune = createDefaultTune();
+    commitTune();
   });
 
   // Band sliders & type selectors

@@ -3520,6 +3520,108 @@ button {
   }
 }
 
+/* ---- Pitch & Concert Tuning Panel (inside DSP Modal) ---- */
+.tune-panel {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tune-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tune-readout-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tune-readout {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.tune-readout.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tune-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.tune-ctrl-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.tune-ctrl-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.tune-a4-row,
+.tune-semi-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tune-hz-input {
+  width: 68px;
+  padding: 4px 6px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.tune-arrow {
+  color: var(--text-muted);
+  font-weight: 700;
+}
+
+.tune-unit {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.tune-note {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+@media (max-width: 720px) {
+  .tune-controls-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ---- In-App Floating YouTube Reference Player ---- */
 .link-yt-play-btn {
   display: inline-flex;

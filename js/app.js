@@ -336,7 +336,9 @@ function renderTopbar(t, computed) {
             </button>`
           : ''
       }
-      <div class="brand-badge" title="${esc(t('appName'))} v${esc(APP_VERSION)}">SF</div>
+      <div class="brand-badge" title="${esc(t('appName'))} v${esc(APP_VERSION)}">
+        <img src="./icons/favicon.svg" alt="StageFlow" class="brand-badge-img" />
+      </div>
 
       <div class="dropdown-anchor">
         <button type="button" class="project-switcher-btn ${ui.openTopMenu === 'projects' ? 'open' : ''}" data-action="toggle-top-menu" data-menu="projects" title="${esc(project.meta.title)}">

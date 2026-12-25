@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e1b4b" />
+      <stop offset="48%" stop-color="#4f46e5" />
+      <stop offset="100%" stop-color="#db2777" />
+    </linearGradient>
+    <linearGradient id="glossGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.02" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.14" />
+    </linearGradient>
+    <linearGradient id="playGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#e0e7ff" />
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0f172a" flood-opacity="0.35" />
+    </filter>
+  </defs>
+
+  <!-- Squircle App Icon Background -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bgGrad)" />
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#glossGrad)" />
+  <rect x="20" y="20" width="472" height="472" rx="108" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="4" />
+
+  <!-- Cue-Sheet Rows (Left) -->
+  <g filter="url(#softShadow)">
+    <!-- Row 1: ON AIR active cue -->
+    <circle cx="118" cy="176" r="18" fill="#34d399" />
+    <rect x="152" y="160" width="112" height="32" rx="16" fill="#ffffff" fill-opacity="0.96" />
+
+    <!-- Row 2: STANDBY cue -->
+    <circle cx="118" cy="256" r="18" fill="#fbbf24" />
+    <rect x="152" y="240" width="84" height="32" rx="16" fill="#ffffff" fill-opacity="0.72" />
+
+    <!-- Row 3: Upcoming cue -->
+    <circle cx="118" cy="336" r="18" fill="#ffffff" fill-opacity="0.45" />
+    <rect x="152" y="320" width="112" height="32" rx="16" fill="#ffffff" fill-opacity="0.52" />
+
+    <!-- Live GO / Play Triangle (Right) -->
+    <path d="M294 166 C294 152 309 144 321 151 L416 239 C427 247 427 265 416 273 L321 361 C309 368 294 360 294 346 Z" fill="url(#playGrad)" />
+  </g>
+
+  <!-- Subtle Bottom 4-Band EQ Accent -->
+  <g fill="#ffffff" fill-opacity="0.38">
+    <rect x="156" y="408" width="40" height="12" rx="6" />
+    <rect x="210" y="402" width="40" height="18" rx="6" fill-opacity="0.58" />
+    <rect x="264" y="398" width="40" height="22" rx="6" fill-opacity="0.72" />
+    <rect x="318" y="406" width="40" height="14" rx="6" />
+  </g>
+</svg>

@@ -154,15 +154,17 @@ button {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 30px;
+  height: 30px;
   border-radius: 7px;
-  background: linear-gradient(135deg, #4f46e5, #ec4899);
-  color: #fff;
-  font-weight: 800;
-  font-size: 12.5px;
+  overflow: hidden;
   flex-shrink: 0;
-  letter-spacing: -0.02em;
+}
+
+.brand-badge-img {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 
 /* Dropdown Anchors & Menus */

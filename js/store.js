@@ -1,5 +1,14 @@
 import { createSampleProject, createBlankProject } from './sampleData.js';
-import { dbListProjects, dbGetProject, dbPutProject, dbDeleteProject } from './db.js';
+import {
+  dbListProjects,
+  dbGetProject,
+  dbPutProject,
+  dbDeleteProject,
+  dbCopyAudioBlob,
+  dbCleanupOrphanAudioBlobs,
+} from './db.js';
+
+export const APP_VERSION = '2.0.0';
 
 const STORAGE_KEY = 'stageflow_concert_project_v1';
 const PREFS_KEY = 'stageflow_prefs_v1';
@@ -10,6 +19,147 @@ export const PALETTE = [
   '#eab308', '#8b5cf6', '#ef4444', '#14b8a6', '#64748b',
 ];
 
+export const EQ_BAND_DEFAULTS = [
+  { id: 'low',    label: 'LOW',    type: 'lowshelf',  freq: 80,   gain: 0, q: 0.7 },
+  { id: 'lomid',  label: 'LO-MID', type: 'peaking',   freq: 350,  gain: 0, q: 1.0 },
+  { id: 'himid',  label: 'HI-MID', type: 'peaking',   freq: 2500, gain: 0, q: 1.0 },
+  { id: 'high',   label: 'HIGH',   type: 'highshelf', freq: 8000, gain: 0, q: 0.7 },
+];
+
+export const EQ_PRESETS = {
+  flat: {
+    labelTh: 'Flat (ปกติ)',
+    labelEn: 'Flat',
+    bands: [
+      { type: 'lowshelf',  freq: 80,   gain: 0,    q: 0.7 },
+      { type: 'peaking',   freq: 350,  gain: 0,    q: 1.0 },
+      { type: 'peaking',   freq: 2500, gain: 0,    q: 1.0 },
+      { type: 'highshelf', freq: 8000, gain: 0,    q: 0.7 },
+    ],
+  },
+  lowcut: {
+    labelTh: 'Low-Cut 80Hz',
+    labelEn: 'Low-Cut 80Hz',
+    bands: [
+      { type: 'highpass',  freq: 80,   gain: 0,    q: 0.7 },
+      { type: 'peaking',   freq: 350,  gain: 0,    q: 1.0 },
+      { type: 'peaking',   freq: 2500, gain: 0,    q: 1.0 },
+      { type: 'highshelf', freq: 8000, gain: 0,    q: 0.7 },
+    ],
+  },
+  cutmud: {
+    labelTh: 'ลดเสียงทึบ 300Hz',
+    labelEn: 'Cut Mud 300Hz',
+    bands: [
+      { type: 'highpass',  freq: 60,   gain: 0,    q: 0.7 },
+      { type: 'peaking',   freq: 300,  gain: -3.5, q: 1.4 },
+      { type: 'peaking',   freq: 2800, gain: 1.5,  q: 1.1 },
+      { type: 'highshelf', freq: 9000, gain: 1.0,  q: 0.7 },
+    ],
+  },
+  vocalpocket: {
+    labelTh: 'เปิดช่องเสียงร้อง',
+    labelEn: 'Vocal Pocket',
+    bands: [
+      { type: 'lowshelf',  freq: 90,   gain: 1.0,  q: 0.7 },
+      { type: 'peaking',   freq: 400,  gain: -1.5, q: 1.2 },
+      { type: 'peaking',   freq: 2200, gain: -3.0, q: 1.6 },
+      { type: 'highshelf', freq: 10000, gain: 1.5, q: 0.7 },
+    ],
+  },
+  bright: {
+    labelTh: 'ใสคมชัด (Bright)',
+    labelEn: 'Bright Air',
+    bands: [
+      { type: 'lowshelf',  freq: 80,   gain: -1.0, q: 0.7 },
+      { type: 'peaking',   freq: 400,  gain: -1.0, q: 1.0 },
+      { type: 'peaking',   freq: 3200, gain: 2.0,  q: 1.2 },
+      { type: 'highshelf', freq: 10000, gain: 3.5, q: 0.7 },
+    ],
+  },
+  warm: {
+    labelTh: 'ทุ้มอุ่น (Warm)',
+    labelEn: 'Warm Low',
+    bands: [
+      { type: 'lowshelf',  freq: 100,  gain: 3.0,  q: 0.7 },
+      { type: 'peaking',   freq: 320,  gain: 1.0,  q: 1.0 },
+      { type: 'peaking',   freq: 3000, gain: -1.5, q: 1.2 },
+      { type: 'highshelf', freq: 8000, gain: -1.5, q: 0.7 },
+    ],
+  },
+};
+
+export function createDefaultEq() {
+  return {
+    enabled: false,
+    bands: EQ_BAND_DEFAULTS.map((b) => ({
+      type: b.type,
+      freq: b.freq,
+      gain: b.gain,
+      q: b.q,
+    })),
+  };
+}
+
+export function normalizeSongEq(eq) {
+  const def = createDefaultEq();
+  if (!eq || !Array.isArray(eq.bands)) return def;
+  return {
+    enabled: Boolean(eq.enabled),
+    bands: def.bands.map((d, idx) => {
+      const b = eq.bands[idx] || {};
+      const validTypes = ['lowshelf', 'highshelf', 'peaking', 'highpass', 'lowpass'];
+      return {
+        type: validTypes.includes(b.type) ? b.type : d.type,
+        freq: Math.max(20, Math.min(20000, Number(b.freq) || d.freq)),
+        gain: Math.max(-12, Math.min(12, Number.isFinite(Number(b.gain)) ? Number(b.gain) : d.gain)),
+        q: Math.max(0.3, Math.min(10, Number(b.q) || d.q)),
+      };
+    }),
+  };
+}
+
+export function hasActiveEqModification(eq) {
+  if (!eq || !eq.enabled || !Array.isArray(eq.bands)) return false;
+  return eq.bands.some((b) => b.type === 'highpass' || b.type === 'lowpass' || Math.abs(Number(b.gain) || 0) >= 0.1);
+}
+
+export const LANDSCAPE_RECOMMENDED_COLS = {
+  no: true,
+  title: true,
+  artists: true,
+  band: true,
+  tech: true,
+  bkt: true,
+  time: true,
+  notes: true,
+};
+
+export const PORTRAIT_RECOMMENDED_COLS = {
+  no: true,
+  title: true,
+  artists: true,
+  band: false,
+  tech: false,
+  bkt: false,
+  time: true,
+  notes: true,
+};
+
+export const DEFAULT_PRINT_PREFS = {
+  orientation: 'landscape', // portrait | landscape
+  paperSize: 'A4',          // A4 | Letter | A3
+  marginMm: 10,             // 8 | 10 | 12 | 18
+  density: 'normal',        // compact | normal | stage
+  preset: 'current',        // current | all | mc | tech | artist
+  artistId: 'all',
+  showClock: true,
+  showSummary: true,
+  pageBreakPerSection: false,
+  inkSaver: false,
+  columns: { ...LANDSCAPE_RECOMMENDED_COLS },
+};
+
 export function uid(prefix = 'id') {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -18,7 +168,6 @@ export function parseDurationToSec(input) {
   if (input === null || input === undefined) return null;
   const str = String(input).trim();
   if (!str) return null;
-  // Support mm:ss or hh:mm:ss
   if (str.includes(':')) {
     const parts = str.split(':').map((p) => Number(p.trim()));
     if (parts.some((n) => Number.isNaN(n) || n < 0)) return null;
@@ -26,7 +175,6 @@ export function parseDurationToSec(input) {
     if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
     return null;
   }
-  // Support plain minutes (e.g. "4" or "4.5")
   const num = Number(str);
   if (!Number.isNaN(num) && num >= 0) {
     return Math.round(num * 60);
@@ -70,7 +218,20 @@ export function addSecondsToClock(startTimeStr, offsetSec) {
   return `${String(nh).padStart(2, '0')}:${String(nm).padStart(2, '0')}`;
 }
 
-function deepClone(obj) {
+export function clockToMinutesOfDay(clockStr) {
+  if (!clockStr || !/^\d{1,2}:\d{2}$/.test(clockStr.trim())) return null;
+  const [h, m] = clockStr.trim().split(':').map(Number);
+  return h * 60 + m;
+}
+
+export function deepClone(obj) {
+  if (typeof structuredClone === 'function') {
+    try {
+      return structuredClone(obj);
+    } catch {
+      // fallback below
+    }
+  }
   return JSON.parse(JSON.stringify(obj));
 }
 
@@ -81,6 +242,19 @@ export class ConcertStore {
     if (!this.project.id) this.project.id = prefs.activeProjectId || uid('proj');
     if (!this.project.updatedAt) this.project.updatedAt = Date.now();
     this.savedProjects = [];
+    this._songMap = new Map();
+    this._rebuildSongIndex();
+
+    const savedPrint = prefs.printPrefs || {};
+    this.printPrefs = {
+      ...DEFAULT_PRINT_PREFS,
+      ...savedPrint,
+      columns: {
+        ...DEFAULT_PRINT_PREFS.columns,
+        ...(savedPrint.columns || {}),
+      },
+    };
+
     this.ui = {
       lang: prefs.lang || 'th',
       theme: prefs.theme || 'light',
@@ -88,6 +262,7 @@ export class ConcertStore {
       sidebarCollapsed: Boolean(prefs.sidebarCollapsed),
       activeTab: 'songs', // songs | artists | musicians | specs
       assetSearch: '',
+      canvasSearch: '',
       showPlacedSongs: prefs.showPlacedSongs ?? false,
       roleView: 'all', // all | mc | tech | artist
       artistFilterId: 'all',
@@ -96,11 +271,22 @@ export class ConcertStore {
       openAssignItemId: null,
       openLinkItemId: null,
       openAudioItemId: null,
+      playerCollapsed: null, // null = auto (mini in Edit, full in Show), true/false = manual override
+      stageZoom: Boolean(prefs.stageZoom),
+      openTopMenu: null, // null | 'projects' | 'more'
     };
     this.history = [];
     this.future = [];
     this.listeners = new Set();
     this._saveTimer = null;
+  }
+
+  _rebuildSongIndex() {
+    this._songMap.clear();
+    const songs = this.project?.assets?.songs || [];
+    for (const s of songs) {
+      this._songMap.set(s.id, s);
+    }
   }
 
   async initDB() {
@@ -113,13 +299,38 @@ export class ConcertStore {
       const found = existing.find((p) => p.id === targetId);
       if (found) {
         this.project = found;
+        this._rebuildSongIndex();
       } else {
         await dbPutProject(deepClone(this.project));
       }
     }
     this.savedProjects = await dbListProjects();
     this._savePrefs();
-    this.emit();
+    this.emit('all');
+    this._cleanupOrphanAudioInBackground();
+  }
+
+  async refreshSavedProjects() {
+    this.savedProjects = await dbListProjects();
+    return this.savedProjects;
+  }
+
+  async _cleanupOrphanAudioInBackground() {
+    try {
+      const allProjects = this.savedProjects.length ? this.savedProjects : await dbListProjects();
+      const validIds = new Set();
+      for (const proj of allProjects) {
+        for (const s of proj?.assets?.songs || []) {
+          validIds.add(s.id);
+        }
+      }
+      for (const s of this.project?.assets?.songs || []) {
+        validIds.add(s.id);
+      }
+      await dbCleanupOrphanAudioBlobs(validIds);
+    } catch {
+      // non-critical background cleanup
+    }
   }
 
   _loadProject() {
@@ -153,7 +364,9 @@ export class ConcertStore {
           theme: this.ui.theme,
           sidebarCollapsed: this.ui.sidebarCollapsed,
           showPlacedSongs: this.ui.showPlacedSongs,
+          stageZoom: this.ui.stageZoom,
           activeProjectId: this.project?.id || null,
+          printPrefs: this.printPrefs,
         })
       );
     } catch {
@@ -161,8 +374,26 @@ export class ConcertStore {
     }
   }
 
+  setPrintPrefs(patch) {
+    if (patch.columns) {
+      this.printPrefs = {
+        ...this.printPrefs,
+        ...patch,
+        columns: { ...this.printPrefs.columns, ...patch.columns },
+      };
+    } else {
+      this.printPrefs = { ...this.printPrefs, ...patch };
+    }
+    this._savePrefs();
+  }
+
   _scheduleSave() {
     this.project.updatedAt = Date.now();
+    // Update cached metadata in savedProjects in-memory without querying IndexedDB
+    const idx = this.savedProjects.findIndex((p) => p.id === this.project.id);
+    if (idx >= 0) {
+      this.savedProjects[idx] = this.project;
+    }
     clearTimeout(this._saveTimer);
     this._saveTimer = setTimeout(async () => {
       try {
@@ -171,8 +402,7 @@ export class ConcertStore {
         // ignore quota errors
       }
       await dbPutProject(deepClone(this.project));
-      this.savedProjects = await dbListProjects();
-    }, 150);
+    }, 300);
   }
 
   subscribe(fn) {
@@ -180,36 +410,47 @@ export class ConcertStore {
     return () => this.listeners.delete(fn);
   }
 
-  emit() {
-    for (const fn of this.listeners) fn(this);
+  emit(scopes = 'all') {
+    const scopeSet = scopes === 'all'
+      ? new Set(['all'])
+      : new Set(Array.isArray(scopes) ? scopes : [scopes]);
+    for (const fn of this.listeners) fn(this, scopeSet);
   }
 
-  mutate(fn, { recordHistory = true } = {}) {
+  mutate(fn, { recordHistory = true, scopes = 'all' } = {}) {
     if (recordHistory) {
       this.history.push(deepClone(this.project));
       if (this.history.length > MAX_HISTORY) this.history.shift();
       this.future = [];
     }
     fn(this.project);
+    this._rebuildSongIndex();
     this._scheduleSave();
-    this.emit();
+    this.emit(scopes);
   }
 
-  setUI(patch) {
+  setUI(patch, scopes = 'all') {
     Object.assign(this.ui, patch);
-    if ('lang' in patch || 'theme' in patch || 'sidebarCollapsed' in patch || 'showPlacedSongs' in patch) {
+    if (
+      'lang' in patch ||
+      'theme' in patch ||
+      'sidebarCollapsed' in patch ||
+      'showPlacedSongs' in patch ||
+      'stageZoom' in patch
+    ) {
       this._savePrefs();
     }
-    this.emit();
+    this.emit(scopes);
   }
 
   undo() {
     if (this.history.length === 0) return false;
     this.future.push(deepClone(this.project));
     this.project = this.history.pop();
+    this._rebuildSongIndex();
     this._pruneSelection();
     this._scheduleSave();
-    this.emit();
+    this.emit('all');
     return true;
   }
 
@@ -217,9 +458,10 @@ export class ConcertStore {
     if (this.future.length === 0) return false;
     this.history.push(deepClone(this.project));
     this.project = this.future.pop();
+    this._rebuildSongIndex();
     this._pruneSelection();
     this._scheduleSave();
-    this.emit();
+    this.emit('all');
     return true;
   }
 
@@ -233,10 +475,10 @@ export class ConcertStore {
     }
   }
 
-  // ---- Computed helpers ----
+  // ---- O(1) Computed helpers ----
 
   getSongById(songId) {
-    return this.project.assets.songs.find((s) => s.id === songId) || null;
+    return this._songMap.get(songId) || null;
   }
 
   getPlacedSongIds() {
@@ -249,59 +491,69 @@ export class ConcertStore {
     return set;
   }
 
-  getFlatItems() {
-    const list = [];
+  // Single-pass computation reused across topbar, sidebar, canvas, and player
+  getComputedView() {
+    const flatItems = [];
+    const flatMap = new Map();
+    const placedSongIds = new Set();
     let songNumber = 0;
     let runningSec = 0;
+    let queuedSongs = 0;
+    let songsMissingTime = 0;
+
     for (const sec of this.project.sections) {
       for (const item of sec.items) {
+        const startOffsetSec = runningSec;
         let dur = null;
+        let num = null;
         if (item.type === 'song') {
           songNumber += 1;
-          const song = this.getSongById(item.songId);
-          dur = song ? song.durationSec : null;
+          queuedSongs += 1;
+          num = songNumber;
+          if (item.songId) placedSongIds.add(item.songId);
+          const song = this._songMap.get(item.songId);
+          dur = song?.durationSec ?? null;
+          if (!dur) songsMissingTime += 1;
         } else {
           dur = item.durationSec ?? null;
         }
-        const startOffsetSec = runningSec;
         if (dur) runningSec += dur;
-        list.push({
+        const entry = {
           sectionId: sec.id,
+          sectionTitle: sec.title,
           item,
-          songNumber: item.type === 'song' ? songNumber : null,
+          songNumber: num,
           durationSec: dur,
           startOffsetSec,
-        });
+        };
+        flatItems.push(entry);
+        flatMap.set(item.id, entry);
       }
     }
-    return list;
+
+    const totalPoolSongs = this.project.assets.songs.length;
+    const unplacedSongs = Math.max(0, totalPoolSongs - placedSongIds.size);
+
+    return {
+      flatItems,
+      flatMap,
+      placedSongIds,
+      stats: {
+        queuedSongs,
+        unplacedSongs,
+        totalSec: runningSec,
+        songsMissingTime,
+        estimatedEnd: addSecondsToClock(this.project.meta.startTime, runningSec),
+      },
+    };
+  }
+
+  getFlatItems() {
+    return this.getComputedView().flatItems;
   }
 
   getStats() {
-    let queuedSongs = 0;
-    let totalSec = 0;
-    let songsMissingTime = 0;
-    for (const sec of this.project.sections) {
-      for (const item of sec.items) {
-        if (item.type === 'song') {
-          queuedSongs += 1;
-          const song = this.getSongById(item.songId);
-          if (song && song.durationSec) totalSec += song.durationSec;
-          else songsMissingTime += 1;
-        } else if (item.durationSec) {
-          totalSec += item.durationSec;
-        }
-      }
-    }
-    const placedIds = this.getPlacedSongIds();
-    const unplacedSongs = this.project.assets.songs.filter((s) => !placedIds.has(s.id)).length;
-    return {
-      queuedSongs,
-      unplacedSongs,
-      totalSec,
-      songsMissingTime,
-      estimatedEnd: addSecondsToClock(this.project.meta.startTime, totalSec),
-    };
+    return this.getComputedView().stats;
   }
 
   // ---- Project Actions ----
@@ -310,11 +562,15 @@ export class ConcertStore {
     if (!proj.id) proj.id = uid('proj');
     proj.updatedAt = Date.now();
     this.project = proj;
+    this._rebuildSongIndex();
     this.history = [];
     this.future = [];
     this.ui.selectedItemIds.clear();
     this.ui.openAssignItemId = null;
     this.ui.openLinkItemId = null;
+    this.ui.openAudioItemId = null;
+    this.ui.canvasSearch = '';
+    this.ui.openTopMenu = null;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(this.project));
     } catch {
@@ -323,7 +579,7 @@ export class ConcertStore {
     await dbPutProject(deepClone(this.project));
     this.savedProjects = await dbListProjects();
     this._savePrefs();
-    this.emit();
+    this.emit('all');
   }
 
   async loadSample() {
@@ -345,10 +601,32 @@ export class ConcertStore {
     return true;
   }
 
+  // Remaps all song IDs & copies stored audio blobs so deleting audio in a duplicate never affects original
   async duplicateCurrentProject() {
     const copy = deepClone(this.project);
     copy.id = uid('proj');
     copy.meta.title = `${copy.meta.title} (Copy)`;
+
+    const songIdMap = new Map();
+    const copyJobs = [];
+    for (const song of copy.assets.songs || []) {
+      const oldId = song.id;
+      const newId = uid('song');
+      song.id = newId;
+      songIdMap.set(oldId, newId);
+      copyJobs.push([oldId, newId]);
+    }
+    for (const sec of copy.sections || []) {
+      sec.id = uid('sec');
+      for (const item of sec.items || []) {
+        item.id = uid(item.type === 'song' ? 'item' : item.type);
+        if (item.type === 'song' && songIdMap.has(item.songId)) {
+          item.songId = songIdMap.get(item.songId);
+        }
+      }
+    }
+
+    await Promise.all(copyJobs.map(([oldId, newId]) => dbCopyAudioBlob(oldId, newId)));
     await this._activateProject(copy);
   }
 
@@ -361,9 +639,11 @@ export class ConcertStore {
       } else {
         await this.createBlank();
       }
+      this._cleanupOrphanAudioInBackground();
       return;
     }
-    this.emit();
+    this._cleanupOrphanAudioInBackground();
+    this.emit('all');
   }
 
   async importProject(data) {
@@ -376,7 +656,7 @@ export class ConcertStore {
   }
 
   updateMeta(patch) {
-    this.mutate((p) => Object.assign(p.meta, patch));
+    this.mutate((p) => Object.assign(p.meta, patch), { scopes: ['topbar', 'canvas'] });
   }
 
   // ---- Asset Actions ----
@@ -390,7 +670,7 @@ export class ConcertStore {
       const color = PALETTE[list.length % PALETTE.length];
       created = { id: uid(category.slice(0, 3)), name: clean, color };
       list.push(created);
-    });
+    }, { scopes: ['sidebar', 'canvas'] });
     return created;
   }
 
@@ -408,7 +688,7 @@ export class ConcertStore {
           song[field] = (song[field] || []).filter((id) => id !== assetId);
         }
       }
-    });
+    }, { scopes: ['sidebar', 'canvas'] });
   }
 
   addSong(title, durationSec = null, targetSectionId = null) {
@@ -469,11 +749,16 @@ export class ConcertStore {
     this._pruneSelection();
   }
 
-  updateSong(songId, patch, { recordHistory = true } = {}) {
+  updateSong(songId, patch, { recordHistory = true, scopes = 'all' } = {}) {
     this.mutate((p) => {
       const song = p.assets.songs.find((s) => s.id === songId);
       if (song) Object.assign(song, patch);
-    }, { recordHistory });
+    }, { recordHistory, scopes });
+  }
+
+  updateSongEq(songId, eq, { recordHistory = false } = {}) {
+    const cleanEq = normalizeSongEq(eq);
+    this.updateSong(songId, { audioEq: cleanEq }, { recordHistory, scopes: ['canvas'] });
   }
 
   assignTagToSong(songId, category, assetId) {
@@ -491,7 +776,7 @@ export class ConcertStore {
       if (!song[field].includes(assetId)) {
         song[field].push(assetId);
       }
-    });
+    }, { scopes: ['canvas', 'sidebar'] });
   }
 
   toggleTagOnSong(songId, category, assetId) {
@@ -509,7 +794,7 @@ export class ConcertStore {
       const idx = song[field].indexOf(assetId);
       if (idx >= 0) song[field].splice(idx, 1);
       else song[field].push(assetId);
-    });
+    }, { scopes: ['canvas', 'sidebar'] });
   }
 
   removeTagFromSong(songId, category, assetId) {
@@ -524,14 +809,23 @@ export class ConcertStore {
       const song = p.assets.songs.find((s) => s.id === songId);
       if (!song || !song[field]) return;
       song[field] = song[field].filter((id) => id !== assetId);
-    });
+    }, { scopes: ['canvas', 'sidebar'] });
   }
 
   addLinkToSong(songId, url, label = '') {
     let cleanUrl = (url || '').trim();
-    if (!cleanUrl) return;
-    if (!/^https?:\/\//i.test(cleanUrl)) {
+    if (!cleanUrl) return false;
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleanUrl)) {
       cleanUrl = `https://${cleanUrl}`;
+    }
+    if (!/^https?:\/\//i.test(cleanUrl)) return false;
+    if (typeof URL === 'function') {
+      try {
+        const parsed = new URL(cleanUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      } catch {
+        return false;
+      }
     }
     this.mutate((p) => {
       const song = p.assets.songs.find((s) => s.id === songId);
@@ -542,7 +836,8 @@ export class ConcertStore {
         label: (label || '').trim(),
         url: cleanUrl,
       });
-    });
+    }, { scopes: ['canvas'] });
+    return true;
   }
 
   removeLinkFromSong(songId, linkId) {
@@ -550,7 +845,7 @@ export class ConcertStore {
       const song = p.assets.songs.find((s) => s.id === songId);
       if (!song || !Array.isArray(song.links)) return;
       song.links = song.links.filter((l) => l.id !== linkId);
-    });
+    }, { scopes: ['canvas'] });
   }
 
   // ---- Section Actions ----
@@ -565,14 +860,14 @@ export class ConcertStore {
         collapsed: false,
         items: [],
       });
-    });
+    }, { scopes: ['canvas', 'multiselect'] });
   }
 
   updateSection(sectionId, patch, { recordHistory = true } = {}) {
     this.mutate((p) => {
       const sec = p.sections.find((s) => s.id === sectionId);
       if (sec) Object.assign(sec, patch);
-    }, { recordHistory });
+    }, { recordHistory, scopes: ['canvas', 'multiselect'] });
   }
 
   moveSection(sectionId, direction) {
@@ -582,7 +877,7 @@ export class ConcertStore {
       if (idx < 0 || target < 0 || target >= p.sections.length) return;
       const [sec] = p.sections.splice(idx, 1);
       p.sections.splice(target, 0, sec);
-    });
+    }, { scopes: ['canvas', 'multiselect'] });
   }
 
   deleteSection(sectionId) {
@@ -604,14 +899,13 @@ export class ConcertStore {
   setAllSectionsCollapsed(collapsed) {
     this.mutate((p) => {
       for (const sec of p.sections) sec.collapsed = collapsed;
-    }, { recordHistory: false });
+    }, { recordHistory: false, scopes: ['canvas'] });
   }
 
   // ---- Timeline Item Actions ----
 
   placeSongInSection(songId, targetSectionId, targetIndex = null) {
     this.mutate((p) => {
-      // Remove if already placed elsewhere (so dragging a placed song moves it cleanly)
       for (const sec of p.sections) {
         sec.items = sec.items.filter((it) => !(it.type === 'song' && it.songId === songId));
       }
@@ -653,7 +947,7 @@ export class ConcertStore {
           return;
         }
       }
-    }, { recordHistory });
+    }, { recordHistory, scopes: ['topbar', 'canvas'] });
   }
 
   removeItemFromCanvas(itemId) {
@@ -665,7 +959,6 @@ export class ConcertStore {
     this.ui.selectedItemIds.delete(itemId);
   }
 
-  // Move single or multiple selected items as a contiguous block to targetSectionId at targetIndex
   moveItemsTo(itemIds, targetSectionId, targetIndex) {
     const idSet = new Set(itemIds);
     if (idSet.size === 0) return;
@@ -674,7 +967,6 @@ export class ConcertStore {
       const targetSec = p.sections.find((s) => s.id === targetSectionId);
       if (!targetSec) return;
 
-      // Calculate adjusted insertion index if items are removed before targetIndex in the SAME section
       let adjustedIndex = targetIndex === null ? targetSec.items.length : targetIndex;
       for (let i = 0; i < Math.min(adjustedIndex, targetSec.items.length); i++) {
         if (idSet.has(targetSec.items[i].id)) {
@@ -682,7 +974,6 @@ export class ConcertStore {
         }
       }
 
-      // Extract items in their current visual order across all sections
       const extracted = [];
       for (const sec of p.sections) {
         const remaining = [];
@@ -696,10 +987,9 @@ export class ConcertStore {
       const clamped = Math.max(0, Math.min(adjustedIndex, targetSec.items.length));
       targetSec.items.splice(clamped, 0, ...extracted);
       targetSec.collapsed = false;
-    });
+    }, { scopes: ['canvas', 'multiselect'] });
   }
 
-  // Nudge selected items up or down by 1 slot within their section(s)
   nudgeSelected(direction) {
     const idSet = this.ui.selectedItemIds;
     if (idSet.size === 0) return;
@@ -723,7 +1013,7 @@ export class ConcertStore {
           }
         }
       }
-    });
+    }, { scopes: ['canvas', 'multiselect'] });
   }
 
   removeSelectedFromCanvas() {
@@ -750,7 +1040,7 @@ export class ConcertStore {
           this.ui.selectedItemIds.add(flat[i]);
         }
         this.ui.lastSelectedItemId = itemId;
-        this.emit();
+        this.emit(['canvas', 'multiselect']);
         return;
       }
     }
@@ -760,13 +1050,13 @@ export class ConcertStore {
       this.ui.selectedItemIds.add(itemId);
     }
     this.ui.lastSelectedItemId = itemId;
-    this.emit();
+    this.emit(['canvas', 'multiselect']);
   }
 
   clearSelection() {
     if (this.ui.selectedItemIds.size === 0) return;
     this.ui.selectedItemIds.clear();
     this.ui.lastSelectedItemId = null;
-    this.emit();
+    this.emit(['canvas', 'multiselect']);
   }
 }

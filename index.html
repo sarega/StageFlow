@@ -7,35 +7,38 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div id="app" class="app-shell">
+  <div id="app" class="app-shell no-print">
     <!-- Top Header -->
-    <header class="topbar no-print" id="topbar"></header>
+    <header class="topbar" id="topbar"></header>
 
     <!-- Main Workspace -->
     <div class="workspace">
       <!-- Left Sidebar: Asset Pool -->
-      <aside class="sidebar no-print" id="sidebar"></aside>
+      <aside class="sidebar" id="sidebar"></aside>
 
       <!-- Right / Main Canvas: Run-of-Show -->
       <main class="canvas-pane" id="canvas-pane"></main>
     </div>
 
     <!-- Multi-Select Floating Action Bar -->
-    <div class="multiselect-bar no-print hidden" id="multiselect-bar"></div>
+    <div class="multiselect-bar hidden" id="multiselect-bar"></div>
 
-    <!-- Live Playback Deck Dock -->
-    <footer class="player-dock no-print hidden" id="player-dock"></footer>
+    <!-- Live Playback Deck Dock / Floating Mini-Player -->
+    <footer class="player-dock hidden" id="player-dock"></footer>
 
     <!-- Modals Root -->
-    <div id="modal-root" class="no-print"></div>
+    <div id="modal-root"></div>
 
     <!-- Hidden File Inputs -->
     <input type="file" id="json-import-input" accept=".json,application/json" class="hidden" />
     <input type="file" id="single-audio-input" accept="audio/*,.wav,.mp3,.m4a,.aac,.ogg,.flac" class="hidden" />
 
     <!-- Toast Container -->
-    <div id="toast-root" class="toast-root no-print"></div>
+    <div id="toast-root" class="toast-root"></div>
   </div>
+
+  <!-- Dedicated Printable Sheet Root (Zero input/textarea clipping in PDF) -->
+  <div id="print-sheet-root" class="print-only-root"></div>
 
   <script type="module" src="./js/app.js"></script>
 </body>

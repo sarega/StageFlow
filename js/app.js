@@ -1,10 +1,18 @@
 import {
+  APP_VERSION,
   ConcertStore,
   PALETTE,
+  EQ_BAND_DEFAULTS,
+  EQ_PRESETS,
+  PORTRAIT_RECOMMENDED_COLS,
+  LANDSCAPE_RECOMMENDED_COLS,
+  normalizeSongEq,
+  hasActiveEqModification,
   parseDurationToSec,
   formatSecToMMSS,
   formatSecToHuman,
   addSecondsToClock,
+  clockToMinutesOfDay,
 } from './store.js';
 import { createTranslator } from './i18n.js';
 import {
@@ -12,21 +20,36 @@ import {
   exportProjectCSV,
   generateLineSummary,
   generateBackingTrackList,
+  buildPrintSheetHtml,
+  applyDynamicPrintPageStyle,
 } from './export.js';
 import {
   LiveAudioPlayer,
   isFolderPickerSupported,
+  isOutputDeviceSelectionSupported,
   formatPlayerTime,
+  gainToDbString,
+  computeEqCurveDb,
 } from './player.js';
 
 const store = new ConcertStore();
 const player = new LiveAudioPlayer(store);
 
-// Track which song is being attached via the hidden single-audio file input
+// Track which song is being attached via hidden single-audio file input
 let pendingSingleAudioSongId = null;
 
 // Drag state (in-memory for reliable cross-event dragover checks)
-let currentDrag = null; // { kind: 'pool-song'|'pool-tag'|'canvas-item', ... }
+let currentDrag = null;
+let lastDragIndicatorKey = '';
+
+// Seek / Slider drag guard so tick updates never steal the slider thumb
+let isUserSeeking = false;
+
+// VU Meter animation frame handle
+let vuRafId = null;
+
+// Active EQ modal songId (so live updates stay synced)
+let openEqSongId = null;
 
 // DOM refs
 const elAppShell = document.getElementById('app');
@@ -39,6 +62,7 @@ const elModalRoot = document.getElementById('modal-root');
 const elToastRoot = document.getElementById('toast-root');
 const elImportInput = document.getElementById('json-import-input');
 const elSingleAudioInput = document.getElementById('single-audio-input');
+const elPrintRoot = document.getElementById('print-sheet-root');
 
 function esc(str) {
   return String(str ?? '')
@@ -47,6 +71,51 @@ function esc(str) {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
+}
+
+// Crisp zero-dependency inline SVG icons (Lucide-style 16px)
+const ICONS = {
+  sidebar: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/>',
+  menu: '<line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>',
+  chevDown: '<polyline points="6 9 12 15 18 9"/>',
+  edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+  radio: '<circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/>',
+  music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  undo: '<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>',
+  redo: '<path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/>',
+  headphones: '<path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+  more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  folder: '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/>',
+  sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+  play: '<polygon points="6 4 20 12 6 20 6 4"/>',
+  pause: '<rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/>',
+  stop: '<rect x="5" y="5" width="14" height="14" rx="2"/>',
+  skipForward: '<polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/>',
+  search: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  clipboard: '<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>',
+  printer: '<polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>',
+  target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/>',
+  minimize: '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/>',
+  maximize: '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/>',
+  volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
+  mic: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+  x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+  returnPool: '<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
+  check: '<polyline points="20 6 9 17 4 12"/>',
+};
+
+function icon(name, size = 15) {
+  const path = ICONS[name] || '';
+  return `<svg class="svg-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
 }
 
 function showToast(message) {
@@ -58,73 +127,94 @@ function showToast(message) {
     div.style.opacity = '0';
     div.style.transition = 'opacity 0.2s';
     setTimeout(() => div.remove(), 220);
-  }, 2400);
+  }, 2600);
 }
 
 function getLinkMeta(url, label) {
   const lower = (url || '').toLowerCase();
-  let icon = '🔗';
+  let tag = 'LINK';
   let kindClass = 'link-chip-default';
   let defaultLabel = 'Audio Link';
 
   if (lower.includes('youtube.com') || lower.includes('youtu.be')) {
-    icon = '▶';
+    tag = 'YT';
     kindClass = 'link-chip-youtube';
     defaultLabel = 'YouTube';
   } else if (lower.includes('drive.google.com') || lower.includes('docs.google.com')) {
-    icon = '☁️';
+    tag = 'GD';
     kindClass = 'link-chip-cloud';
     defaultLabel = 'Google Drive';
   } else if (lower.includes('dropbox.com')) {
-    icon = '☁️';
+    tag = 'DB';
     kindClass = 'link-chip-cloud';
     defaultLabel = 'Dropbox';
   } else if (lower.includes('onedrive.live.com') || lower.includes('1drv.ms') || lower.includes('sharepoint.com')) {
-    icon = '☁️';
+    tag = 'OD';
     kindClass = 'link-chip-cloud';
     defaultLabel = 'OneDrive';
   } else if (lower.includes('icloud.com')) {
-    icon = '☁️';
+    tag = 'iC';
     kindClass = 'link-chip-cloud';
     defaultLabel = 'iCloud';
   } else if (lower.includes('soundcloud.com')) {
-    icon = '🔊';
+    tag = 'SC';
     kindClass = 'link-chip-cloud';
     defaultLabel = 'SoundCloud';
   }
 
   return {
-    icon,
+    tag,
     kindClass,
     displayLabel: (label || '').trim() || defaultLabel,
   };
 }
 
 // ============================================================
-// RENDERING
+// GRANULAR RENDERING
 // ============================================================
 
-function renderAll() {
+function render(storeInstance, scopes = new Set(['all'])) {
   const t = createTranslator(store.ui.lang);
   document.documentElement.lang = store.ui.lang;
   document.documentElement.dataset.theme = store.ui.theme;
+  elAppShell.classList.toggle('stage-zoom', store.ui.mode === 'show' && store.ui.stageZoom);
 
-  player.ensureStandby();
-  renderTopbar(t);
-  renderSidebar(t);
-  renderCanvas(t);
-  renderMultiSelectBar(t);
-  renderPlayerDock(t);
+  const isAll = scopes.has('all');
+  const computed = store.getComputedView();
+
+  if (isAll || scopes.has('player') || scopes.has('canvas')) {
+    player.ensureStandby();
+  }
+  if (isAll || scopes.has('topbar')) renderTopbar(t, computed);
+  if (isAll || scopes.has('sidebar')) renderSidebar(t, computed);
+  if (isAll || scopes.has('canvas')) renderCanvas(t, computed);
+  if (isAll || scopes.has('multiselect')) renderMultiSelectBar(t);
+  if (isAll || scopes.has('player')) renderPlayerDock(t, computed);
 }
 
-function getItemSummary(itemId) {
+function getItemSummary(itemId, computed = null) {
   if (!itemId) return null;
-  const flat = store.getFlatItems();
-  const entry = flat.find((x) => x.item.id === itemId);
-  if (!entry) return null;
-  const { item, songNumber } = entry;
-  const artistMap = new Map(store.project.assets.artists.map((a) => [a.id, a.name]));
-  const specMap = new Map(store.project.assets.specs.map((s) => [s.id, s.name]));
+  const view = computed || store.getComputedView();
+  const entry = view.flatMap.get(itemId);
+  if (!entry) {
+    // Fallback to cached snapshot if user switched project/view while audio plays in background!
+    if (player.state.activeItemId === itemId && player.state.activeSnapshot) {
+      return {
+        item: null,
+        song: null,
+        badge: player.state.activeSnapshot.badge,
+        title: player.state.activeSnapshot.title,
+        meta: player.state.activeSnapshot.meta,
+        startOffsetSec: null,
+        audioStatus: { playable: player.state.hasAudio, source: 'active', fileName: '' },
+      };
+    }
+    return null;
+  }
+
+  const { item, songNumber, startOffsetSec } = entry;
+  const artistMap = new Map((store.project.assets.artists || []).map((a) => [a.id, a.name]));
+  const specMap = new Map((store.project.assets.specs || []).map((s) => [s.id, s.name]));
 
   if (item.type === 'song') {
     const song = store.getSongById(item.songId);
@@ -137,13 +227,14 @@ function getItemSummary(itemId) {
       song,
       badge: `#${songNumber}`,
       title: song.title,
+      startOffsetSec,
       meta: [
-        artists.length ? `🎤 ${artists.join(' + ')}` : '',
-        specs.length ? `⚙️ ${specs.slice(0, 3).join(', ')}` : '',
-        audioStatus.playable ? `🎵 ${audioStatus.fileName}` : '',
+        artists.length ? artists.join(' + ') : '',
+        specs.length ? specs.slice(0, 3).join(', ') : '',
+        audioStatus.playable ? audioStatus.fileName.split('/').pop() : '',
       ]
         .filter(Boolean)
-        .join('  •  '),
+        .join(' • '),
       audioStatus,
     };
   }
@@ -152,14 +243,19 @@ function getItemSummary(itemId) {
     song: null,
     badge: item.type === 'mc' ? 'MC' : 'BRK',
     title: item.title || (item.type === 'mc' ? 'MC Segment' : 'Break / Changeover'),
+    startOffsetSec,
     meta: (item.notes || '').split('\n')[0] || '',
     audioStatus: { playable: false, source: 'none', fileName: '' },
   };
 }
 
-function renderTopbar(t) {
+// ============================================================
+// TOPBAR (Clean 3-Zone Architecture)
+// ============================================================
+
+function renderTopbar(t, computed) {
   const { project, ui } = store;
-  const stats = store.getStats();
+  const { stats } = computed;
   const targetSec = (project.meta.targetMinutes || 180) * 60;
   const overTarget = stats.totalSec > targetSec;
   const isShowMode = ui.mode === 'show';
@@ -177,70 +273,130 @@ function renderTopbar(t) {
       ? t('audioFolderReconnect', { name: player.folderName })
       : t('audioFolderBtn');
 
+  const preflight = player.getPreflightStats();
+  const missingCount = preflight.missing.length;
+
+  const projectsMenuHtml =
+    ui.openTopMenu === 'projects'
+      ? `<div class="dropdown-menu dropdown-left">
+          <div class="dropdown-section-label">${esc(t('switchProject'))}</div>
+          <div class="dropdown-scroll-list">
+            ${(store.savedProjects.length ? store.savedProjects : [project])
+              .slice(0, 6)
+              .map((p) => {
+                const active = p.id === project.id;
+                return `<button type="button" class="dropdown-item ${active ? 'active' : ''}" data-action="quick-switch-project" data-project-id="${esc(p.id)}">
+                  <span class="dropdown-item-text">${esc(p.meta?.title || 'Untitled')}</span>
+                  ${active ? `<span class="dropdown-check">${icon('check', 14)}</span>` : ''}
+                </button>`;
+              })
+              .join('')}
+          </div>
+          <div class="dropdown-divider"></div>
+          <button type="button" class="dropdown-item" data-action="open-projects">${icon('folder', 14)} <span>${esc(t('manageProjects'))}</span></button>
+          <button type="button" class="dropdown-item" data-action="open-settings">${icon('settings', 14)} <span>${esc(t('projectSettings'))}</span></button>
+          <button type="button" class="dropdown-item" data-action="quick-save-json">${icon('save', 14)} <span>${esc(t('saveFileBtn'))}</span></button>
+        </div>`
+      : '';
+
+  const moreMenuHtml =
+    ui.openTopMenu === 'more'
+      ? `<div class="dropdown-menu dropdown-right">
+          <button type="button" class="dropdown-item" data-action="open-settings">${icon('settings', 14)} <span>${esc(t('projectSettings'))}</span></button>
+          <button type="button" class="dropdown-item" data-action="open-projects">${icon('folder', 14)} <span>${esc(t('projectsBtn'))}</span></button>
+          <div class="dropdown-divider"></div>
+          <div class="dropdown-control-row">
+            <span>${esc(t('themeLabel'))}</span>
+            <div class="mini-seg">
+              <button type="button" class="${ui.theme === 'light' ? 'active' : ''}" data-action="set-theme" data-theme="light">${icon('sun', 13)} ${esc(t('themeLight'))}</button>
+              <button type="button" class="${ui.theme === 'dark' ? 'active' : ''}" data-action="set-theme" data-theme="dark">${icon('moon', 13)} ${esc(t('themeDark'))}</button>
+            </div>
+          </div>
+          <div class="dropdown-control-row">
+            <span>${esc(t('langLabel'))}</span>
+            <div class="mini-seg">
+              <button type="button" class="${ui.lang === 'th' ? 'active' : ''}" data-action="set-lang" data-lang="th">ไทย</button>
+              <button type="button" class="${ui.lang === 'en' ? 'active' : ''}" data-action="set-lang" data-lang="en">EN</button>
+            </div>
+          </div>
+          <div class="dropdown-divider"></div>
+          <div class="dropdown-section-label" style="display:flex;justify-content:space-between;align-items:center;">
+            <span>${esc(t('appName'))}</span>
+            <span style="font-family:var(--font-mono);opacity:0.85;">v${esc(APP_VERSION)}</span>
+          </div>
+        </div>`
+      : '';
+
   elTopbar.innerHTML = `
     <div class="topbar-left">
       ${
         !isShowMode
-          ? `<button class="btn btn-icon" data-action="toggle-sidebar" title="${esc(ui.sidebarCollapsed ? t('toggleSidebarShow') : t('toggleSidebarHide'))}">
-              ${ui.sidebarCollapsed ? '☰' : '◧'}
+          ? `<button class="btn btn-icon btn-ghost" data-action="toggle-sidebar" title="${esc(ui.sidebarCollapsed ? t('toggleSidebarShow') : t('toggleSidebarHide'))}">
+              ${ui.sidebarCollapsed ? icon('menu', 16) : icon('sidebar', 16)}
             </button>`
           : ''
       }
-      <div class="brand-badge" title="${esc(t('appName'))}">SF</div>
-      <div class="project-heading" data-action="open-settings" title="${esc(project.meta.title)}${project.meta.subtitle ? ' — ' + esc(project.meta.subtitle) : ''} (${esc(t('projectSettings'))})">
-        <div class="project-title">${esc(project.meta.title)}</div>
-        <div class="project-subtitle">${esc(project.meta.subtitle || t('appSubtitle'))}</div>
-      </div>
+      <div class="brand-badge" title="${esc(t('appName'))} v${esc(APP_VERSION)}">SF</div>
 
-      <div class="mode-switcher">
-        <button class="mode-btn ${!isShowMode ? 'active' : ''}" data-action="set-mode" data-mode="edit">📝 ${esc(t('modeEdit'))}</button>
-        <button class="mode-btn show-btn ${isShowMode ? 'active' : ''}" data-action="set-mode" data-mode="show">🎛 ${esc(t('modeShow'))}</button>
+      <div class="dropdown-anchor">
+        <button type="button" class="project-switcher-btn ${ui.openTopMenu === 'projects' ? 'open' : ''}" data-action="toggle-top-menu" data-menu="projects" title="${esc(project.meta.title)}">
+          <div class="project-heading">
+            <div class="project-title">${esc(project.meta.title)}</div>
+            <div class="project-subtitle">${esc(project.meta.subtitle || t('appSubtitle'))}</div>
+          </div>
+          <span class="switcher-caret">${icon('chevDown', 14)}</span>
+        </button>
+        ${projectsMenuHtml}
       </div>
     </div>
 
-    <div class="topbar-stats">
-      <div class="stat-pill" title="${esc(t('totalSongs'))}: ${stats.queuedSongs}${stats.unplacedSongs > 0 ? ' • ' + stats.unplacedSongs + ' ' + esc(t('unplacedSongs')) : ''}">
-        <span>🎵</span>
-        <strong>${stats.queuedSongs}</strong>
-        ${!isShowMode && stats.unplacedSongs > 0 ? `<span class="stat-muted">(+${stats.unplacedSongs})</span>` : ''}
+    <div class="topbar-center">
+      <div class="mode-switcher">
+        <button class="mode-btn ${!isShowMode ? 'active' : ''}" data-action="set-mode" data-mode="edit">
+          ${icon('edit', 13)}
+          <span>${esc(t('modeEdit'))}</span>
+        </button>
+        <button class="mode-btn show-btn ${isShowMode ? 'active' : ''}" data-action="set-mode" data-mode="show">
+          ${icon('radio', 13)}
+          <span>${esc(t('modeShow'))}</span>
+        </button>
       </div>
-      <div class="stat-pill ${overTarget ? 'warn' : ''}" title="${esc(t('totalDuration'))}: ${esc(formatSecToHuman(stats.totalSec, ui.lang))} / ${esc(formatSecToHuman(targetSec, ui.lang))}">
-        <span>⏱</span>
-        <strong>${esc(formatSecToHuman(stats.totalSec, ui.lang))}</strong>
-        <span class="stat-muted">/ ${esc(formatSecToHuman(targetSec, ui.lang))}</span>
-        ${stats.estimatedEnd ? `<span class="stat-end">→ ${esc(stats.estimatedEnd)}</span>` : ''}
-      </div>
+
+      <button type="button" class="stat-pill stat-pill-btn ${overTarget ? 'warn' : ''}" data-action="open-settings" title="${esc(t('projectSettings'))}">
+        <span class="stat-part">${icon('music', 13)} <strong>${stats.queuedSongs}</strong>${!isShowMode && stats.unplacedSongs > 0 ? `<span class="stat-muted">+${stats.unplacedSongs}</span>` : ''}</span>
+        <span class="stat-sep">•</span>
+        <span class="stat-part">${icon('clock', 13)} <strong>${esc(formatSecToHuman(stats.totalSec, ui.lang))}</strong><span class="stat-muted">/${esc(formatSecToHuman(targetSec, ui.lang))}</span>${stats.estimatedEnd ? `<span class="stat-end">→ ${esc(stats.estimatedEnd)}</span>` : ''}</span>
+      </button>
     </div>
 
     <div class="topbar-actions">
-      ${
-        !isShowMode
-          ? `<div class="btn-group-tight">
-               <button class="btn btn-icon" data-action="undo" ${store.history.length === 0 ? 'disabled' : ''} title="${esc(t('undo'))} (Ctrl/Cmd+Z)">↶</button>
-               <button class="btn btn-icon" data-action="redo" ${store.future.length === 0 ? 'disabled' : ''} title="${esc(t('redo'))} (Ctrl/Cmd+Shift+Z)">↷</button>
-             </div>`
-          : ''
-      }
       <button class="btn btn-compact" data-action="open-audio-manager" title="${esc(folderBtnTitle)}">
         <span class="folder-status-dot ${folderDotClass}"></span>
-        <span>🎧</span>
+        ${icon('headphones', 14)}
         <span class="btn-label-md">${esc(t('audioFolderBtn'))}</span>
+        ${missingCount > 0 ? `<span class="mini-warn-badge" title="${esc(t('preflightMissing', { n: missingCount }))}">${missingCount}</span>` : ''}
       </button>
-      <button class="btn btn-compact" data-action="open-projects" title="${esc(t('projectsBtn'))}">
-        <span>📁</span>
-        <span class="btn-label-md">${esc(t('projectsBtn'))}</span>
-      </button>
+
       <button class="btn btn-primary btn-compact" data-action="open-export" title="${esc(t('exportBtn'))}">
-        <span>⬇</span>
+        ${icon('download', 14)}
         <span>${esc(t('exportBtn'))}</span>
       </button>
-      <button class="btn btn-icon lang-toggle" data-action="toggle-lang" title="Switch Thai / English">${ui.lang.toUpperCase()}</button>
-      <button class="btn btn-icon" data-action="toggle-theme" title="${esc(ui.theme === 'light' ? t('themeDark') : t('themeLight'))}">${ui.theme === 'light' ? '🌙' : '☀️'}</button>
+
+      <div class="dropdown-anchor">
+        <button type="button" class="btn btn-icon ${ui.openTopMenu === 'more' ? 'active-menu' : ''}" data-action="toggle-top-menu" data-menu="more" title="${esc(t('moreMenu'))}">
+          ${icon('more', 16)}
+        </button>
+        ${moreMenuHtml}
+      </div>
     </div>
   `;
 }
 
-function renderSidebar(t) {
+// ============================================================
+// SIDEBAR (Streamlined Asset Pool)
+// ============================================================
+
+function renderSidebar(t, computed) {
   const { project, ui } = store;
   const shouldHide = Boolean(ui.sidebarCollapsed) || ui.mode === 'show';
   elSidebar.classList.toggle('collapsed', shouldHide);
@@ -248,7 +404,8 @@ function renderSidebar(t) {
     elSidebar.innerHTML = '';
     return;
   }
-  const placedIds = store.getPlacedSongIds();
+
+  const placedIds = computed.placedSongIds;
   const q = ui.assetSearch.trim().toLowerCase();
 
   const tabs = [
@@ -266,6 +423,7 @@ function renderSidebar(t) {
   };
 
   let listHtml = '';
+  let isEmptyList = false;
 
   if (ui.activeTab === 'songs') {
     const songs = project.assets.songs.filter((s) => {
@@ -275,6 +433,7 @@ function renderSidebar(t) {
     });
 
     if (songs.length === 0) {
+      isEmptyList = true;
       listHtml = `<div class="empty-state">${esc(t('emptySongsPool'))}</div>`;
     } else {
       const artistMap = new Map(project.assets.artists.map((a) => [a.id, a]));
@@ -292,12 +451,12 @@ function renderSidebar(t) {
                 <div class="pool-song-meta">
                   ${isPlaced ? `<span class="mini-badge">${esc(t('placedBadge'))}</span>` : ''}
                   ${song.durationSec ? `<span>${esc(formatSecToMMSS(song.durationSec))}</span>` : ''}
-                  ${artistNames.length ? `<span>🎤 ${esc(artistNames.join(', '))}</span>` : ''}
+                  ${artistNames.length ? `<span>${esc(artistNames.join(', '))}</span>` : ''}
                 </div>
               </div>
               ${
                 !isPlaced
-                  ? `<button class="btn btn-sm btn-ghost" data-action="quick-place-song" data-song-id="${esc(song.id)}" title="Add to last section">＋</button>`
+                  ? `<button class="btn btn-sm btn-ghost" data-action="quick-place-song" data-song-id="${esc(song.id)}" title="Add to last section">${icon('plus', 13)}</button>`
                   : ''
               }
               <button class="icon-delete" data-action="delete-pool-song" data-song-id="${esc(song.id)}" title="${esc(t('deleteItem'))}">×</button>
@@ -309,6 +468,7 @@ function renderSidebar(t) {
   } else {
     const items = project.assets[ui.activeTab] || [];
     const filtered = items.filter((item) => !q || item.name.toLowerCase().includes(q));
+    isEmptyList = filtered.length === 0;
     listHtml = filtered
       .map(
         (asset) => `
@@ -325,7 +485,7 @@ function renderSidebar(t) {
       .join('');
   }
 
-  // Preserve search focus AND scroll position of the asset list
+  // Preserve search focus & scroll position
   const prevList = elSidebar.querySelector('.asset-list');
   const savedListScroll = prevList ? prevList.scrollTop : 0;
   const activeEl = document.activeElement;
@@ -353,16 +513,21 @@ function renderSidebar(t) {
     </div>
 
     <div class="sidebar-controls">
-      ${
-        ui.activeTab === 'songs'
-          ? `<button class="btn btn-primary" data-action="open-bulk-paste">📋 ${esc(t('bulkPasteBtn'))}</button>`
-          : ''
-      }
       <form class="inline-add-form" id="quick-add-asset-form">
         <input class="input" id="quick-add-asset-input" type="text" placeholder="${esc(placeholderMap[ui.activeTab])}" autocomplete="off" />
         <button class="btn" type="submit">${esc(t('addBtn'))}</button>
       </form>
-      <input class="input" id="asset-search-input" type="search" value="${esc(ui.assetSearch)}" placeholder="${esc(t('searchAssets'))}" />
+      <div class="sidebar-search-row">
+        <div class="search-input-wrap">
+          <span class="search-icon">${icon('search', 13)}</span>
+          <input class="input input-with-icon" id="asset-search-input" type="search" value="${esc(ui.assetSearch)}" placeholder="${esc(t('searchAssets'))}" />
+        </div>
+        ${
+          ui.activeTab === 'songs'
+            ? `<button class="btn btn-primary btn-sm" data-action="open-bulk-paste" title="${esc(t('bulkPasteTitle'))}">${icon('clipboard', 13)} <span>${esc(t('bulkPasteBtn'))}</span></button>`
+            : ''
+        }
+      </div>
       ${
         ui.activeTab === 'songs'
           ? `<label class="checkbox-row">
@@ -371,18 +536,18 @@ function renderSidebar(t) {
             </label>`
           : ''
       }
-      <div class="sidebar-tip">
-        💡 ${esc(ui.activeTab === 'songs' ? t('dragSongTip') : t('dragTagTip'))}
-      </div>
+      ${
+        isEmptyList
+          ? `<div class="sidebar-tip">${esc(ui.activeTab === 'songs' ? t('dragSongTip') : t('dragTagTip'))}</div>`
+          : ''
+      }
     </div>
 
     <div class="asset-list">${listHtml}</div>
   `;
 
   const newList = elSidebar.querySelector('.asset-list');
-  if (newList) {
-    newList.scrollTop = savedListScroll;
-  }
+  if (newList) newList.scrollTop = savedListScroll;
 
   if (wasSearchFocused) {
     const newInput = document.getElementById('asset-search-input');
@@ -393,45 +558,71 @@ function renderSidebar(t) {
   }
 }
 
-function itemMatchesRoleView(item, song, ui) {
-  if (ui.roleView === 'all') return true;
-  if (ui.roleView === 'mc') return item.type === 'mc' || item.type === 'break';
-  if (ui.roleView === 'tech') return true;
+// ============================================================
+// CANVAS & CUE-SHEET TABLE (Sticky Header + Search + Real Role Views)
+// ============================================================
+
+function itemMatchesRoleAndSearch(item, song, ui, artistMap, musicianMap, specMap) {
+  // 1. Role filter
+  if (ui.roleView === 'mc' && item.type !== 'mc' && item.type !== 'break') return false;
   if (ui.roleView === 'artist') {
-    if (ui.artistFilterId === 'all') return item.type === 'song';
-    return item.type === 'song' && song && (song.artistIds || []).includes(ui.artistFilterId);
-  }
-  return true;
-}
-
-function renderCanvas(t) {
-  const { project, ui } = store;
-  const stats = store.getStats();
-  const artistMap = new Map(project.assets.artists.map((a) => [a.id, a]));
-  const musicianMap = new Map(project.assets.musicians.map((m) => [m.id, m]));
-  const specMap = new Map(project.assets.specs.map((s) => [s.id, s]));
-
-  // Precompute global song numbers & running clock offsets
-  const flatMeta = new Map();
-  let songNo = 0;
-  let runningSec = 0;
-  for (const sec of project.sections) {
-    for (const item of sec.items) {
-      const startOffsetSec = runningSec;
-      let dur = null;
-      let num = null;
-      if (item.type === 'song') {
-        songNo += 1;
-        num = songNo;
-        const song = store.getSongById(item.songId);
-        dur = song?.durationSec ?? null;
-      } else {
-        dur = item.durationSec ?? null;
-      }
-      if (dur) runningSec += dur;
-      flatMeta.set(item.id, { songNo: num, startOffsetSec, durationSec: dur });
+    if (item.type !== 'song') return false;
+    if (ui.artistFilterId !== 'all' && (!song || !(song.artistIds || []).includes(ui.artistFilterId))) {
+      return false;
     }
   }
+
+  // 2. Canvas quick search filter
+  const q = (ui.canvasSearch || '').trim().toLowerCase();
+  if (!q) return true;
+
+  if (item.type === 'song' && song) {
+    if ((song.title || '').toLowerCase().includes(q)) return true;
+    if ((song.notes || '').toLowerCase().includes(q)) return true;
+    if ((song.audioFileName || '').toLowerCase().includes(q)) return true;
+    if ((song.artistIds || []).some((id) => (artistMap.get(id)?.name || '').toLowerCase().includes(q))) return true;
+    if ((song.musicianIds || []).some((id) => (musicianMap.get(id)?.name || '').toLowerCase().includes(q))) return true;
+    if ((song.specIds || []).some((id) => (specMap.get(id)?.name || '').toLowerCase().includes(q))) return true;
+    return false;
+  }
+
+  if ((item.title || '').toLowerCase().includes(q)) return true;
+  if ((item.notes || '').toLowerCase().includes(q)) return true;
+  return false;
+}
+
+function getScheduleVarianceBadge(activeSummary, t) {
+  if (!activeSummary || activeSummary.startOffsetSec === null || activeSummary.startOffsetSec === undefined) {
+    return '';
+  }
+  const plannedClock = addSecondsToClock(store.project.meta.startTime, activeSummary.startOffsetSec);
+  const plannedMin = clockToMinutesOfDay(plannedClock);
+  if (plannedMin === null) return '';
+
+  const now = new Date();
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  let diff = nowMin - plannedMin;
+  // Handle midnight rollover nicely
+  if (diff < -720) diff += 1440;
+  if (diff > 720) diff -= 1440;
+  // Only show variance if within +-4 hours of show window (avoid confusing variance during daytime prep)
+  if (Math.abs(diff) > 240) return '';
+
+  if (Math.abs(diff) <= 1) {
+    return `<span class="variance-pill on-time">${esc(t('onSchedule'))}</span>`;
+  }
+  if (diff > 1) {
+    return `<span class="variance-pill behind">${esc(t('behindSchedule', { m: diff }))}</span>`;
+  }
+  return `<span class="variance-pill ahead">${esc(t('aheadSchedule', { m: Math.abs(diff) }))}</span>`;
+}
+
+function renderCanvas(t, computed) {
+  const { project, ui } = store;
+  const artistMap = new Map((project.assets.artists || []).map((a) => [a.id, a]));
+  const musicianMap = new Map((project.assets.musicians || []).map((m) => [m.id, m]));
+  const specMap = new Map((project.assets.specs || []).map((s) => [s.id, s]));
+  const flatMap = computed.flatMap;
 
   const roleTabs = [
     { id: 'all', label: t('viewAll') },
@@ -441,71 +632,105 @@ function renderCanvas(t) {
   ];
 
   const isShowMode = ui.mode === 'show';
-  const showArtistsCol = ui.roleView !== 'mc';
-  const showBandCol = ui.roleView !== 'mc';
-  const showTechCol = ui.roleView !== 'mc';
-  const showBktCol = ui.roleView !== 'mc';
-  const totalCols = 4 + (showArtistsCol ? 1 : 0) + (showBandCol ? 1 : 0) + (showTechCol ? 1 : 0) + (showBktCol ? 1 : 0) + 1;
-  // Columns: No | Song/Cue | [Artists] | [Band] | [Tech] | [BKT] | Time | Notes | Actions(no-print)
 
-  const activeSummary = getItemSummary(player.state.activeItemId);
-  const standbySummary = getItemSummary(player.state.standbyItemId);
+  // Real Role-Specific Column Visibility!
+  const showArtistsCol = ui.roleView === 'all' || ui.roleView === 'artist';
+  const showBandCol = ui.roleView === 'all' || ui.roleView === 'tech' || ui.roleView === 'artist';
+  const showTechCol = ui.roleView === 'all' || ui.roleView === 'tech';
+  const showBktCol = ui.roleView === 'all' || ui.roleView === 'tech';
+  const totalCols =
+    4 +
+    (showArtistsCol ? 1 : 0) +
+    (showBandCol ? 1 : 0) +
+    (showTechCol ? 1 : 0) +
+    (showBktCol ? 1 : 0) +
+    1;
+
+  const activeSummary = getItemSummary(player.state.activeItemId, computed);
+  const standbySummary = getItemSummary(player.state.standbyItemId, computed);
   const nowClockStr = new Date().toLocaleTimeString('en-GB', { hour12: false });
+  const varianceHtml = getScheduleVarianceBadge(activeSummary, t);
+  const isPlayingAudio = player.state.hasAudio && player.state.status === 'playing';
 
   const showBannerHtml = isShowMode
     ? `
-      <div class="show-console-banner no-print" id="show-console-banner">
+      <div class="show-console-banner" id="show-console-banner">
         <div class="show-clock-box">
           <div class="show-clock-time" id="live-wall-clock">${esc(nowClockStr)}</div>
-          <div class="show-clock-sub">${esc(t('showBannerLocked').split('(')[0].trim())}</div>
+          <div class="show-clock-sub" id="live-schedule-variance">${varianceHtml || esc(t('showBannerLocked').split('(')[0].trim())}</div>
         </div>
 
         <div class="show-cue-box on-air">
-          <div class="show-cue-label">🟢 ${esc(t('onAirLabel'))}</div>
+          <div class="show-cue-label-row">
+            <span class="show-cue-label">● ${esc(t('onAirLabel'))}</span>
+            ${
+              player.state.activeSongId
+                ? `<button type="button" class="btn-mini-eq" data-action="open-eq" data-song-id="${esc(player.state.activeSongId)}">${icon('sliders', 12)} EQ</button>`
+                : ''
+            }
+          </div>
           <div class="show-cue-title">${activeSummary ? `${esc(activeSummary.badge)} ${esc(activeSummary.title)}` : esc(t('noActiveCue'))}</div>
           <div class="show-cue-meta">${activeSummary ? esc(activeSummary.meta || t('liveCueBadge')) : ''}</div>
         </div>
 
         <div class="show-cue-box standby">
-          <div class="show-cue-label">🟡 ${esc(t('standbyLabel'))}</div>
+          <div class="show-cue-label-row">
+            <span class="show-cue-label">◎ ${esc(t('standbyLabel'))}</span>
+            ${player.state.standbyPreloaded ? `<span class="preloaded-pill">${esc(t('standbyReadyBadge'))}</span>` : ''}
+          </div>
           <div class="show-cue-title">${standbySummary ? `${esc(standbySummary.badge)} ${esc(standbySummary.title)}` : '—'}</div>
           <div class="show-cue-meta">${standbySummary ? esc(standbySummary.meta) : ''}</div>
         </div>
 
-        <button class="btn-go-live" data-action="player-go" ${!standbySummary ? 'disabled' : ''}>
-          <span>▶ ${esc(t('goBtn'))}</span>
-          <span style="font-size:11px;font-weight:500;opacity:.9;">${standbySummary ? esc(standbySummary.badge) : ''}</span>
-        </button>
+        <div class="show-go-stack">
+          <button class="btn-go-live ${isPlayingAudio && player.state.safeGoLock ? 'is-locked' : ''}" data-action="player-go" ${!standbySummary ? 'disabled' : ''}>
+            <span class="go-main-text">${icon('play', 15)} ${esc(t('goBtn'))}</span>
+            <span class="go-sub-text">${standbySummary ? esc(standbySummary.badge) : ''}</span>
+          </button>
+          ${
+            isPlayingAudio && standbySummary
+              ? `<button class="btn-fade-go" data-action="player-fade-go" title="${esc(t('fadeAndGoBtn'))}">${esc(t('fadeAndGoBtn'))} (${player.state.fadeDurationSec}s)</button>`
+              : ''
+          }
+        </div>
       </div>
     `
     : '';
+
+  const hasSearch = Boolean((ui.canvasSearch || '').trim());
+  let totalVisibleRows = 0;
 
   const tableBodiesHtml = project.sections
     .map((sec, secIdx) => {
       let secSongs = 0;
       let secSec = 0;
       for (const it of sec.items) {
-        const meta = flatMeta.get(it.id);
+        const meta = flatMap.get(it.id);
         if (it.type === 'song') secSongs += 1;
         if (meta?.durationSec) secSec += meta.durationSec;
       }
 
       const visibleItems = sec.items.filter((it) => {
         const song = it.type === 'song' ? store.getSongById(it.songId) : null;
-        return itemMatchesRoleView(it, song, ui);
+        return itemMatchesRoleAndSearch(it, song, ui, artistMap, musicianMap, specMap);
       });
+      totalVisibleRows += visibleItems.length;
+
+      if (hasSearch && visibleItems.length === 0) {
+        return '';
+      }
 
       const sectionHeaderRow = `
         <tr class="section-row" style="--sec-color:${esc(sec.color)}" data-section-id="${esc(sec.id)}">
           <td colspan="${totalCols}">
             <div class="section-row-inner">
               <div class="section-header-left">
-                <button class="collapse-btn no-print" data-action="toggle-section-collapse" data-section-id="${esc(sec.id)}">
+                <button class="collapse-btn" data-action="toggle-section-collapse" data-section-id="${esc(sec.id)}">
                   ${sec.collapsed ? '▸' : '▾'}
                 </button>
                 ${
                   !isShowMode
-                    ? `<span class="color-dot no-print" style="background:${esc(sec.color)};cursor:pointer;width:11px;height:11px" data-action="cycle-section-color" data-section-id="${esc(sec.id)}" title="${esc(t('sectionColor'))}"></span>`
+                    ? `<span class="color-dot" style="background:${esc(sec.color)};cursor:pointer;width:11px;height:11px" data-action="cycle-section-color" data-section-id="${esc(sec.id)}" title="${esc(t('sectionColor'))}"></span>`
                     : `<span class="color-dot" style="background:${esc(sec.color)};width:11px;height:11px"></span>`
                 }
                 <input class="section-title-input" type="text" value="${esc(sec.title)}" ${isShowMode ? 'readonly' : ''} data-edit-section-title="${esc(sec.id)}" />
@@ -513,11 +738,11 @@ function renderCanvas(t) {
 
               <div class="section-meta">
                 <span>${secSongs} ${esc(t('sectionSongsCount'))}</span>
-                ${secSec > 0 ? `<span>• ⏱ ${esc(formatSecToHuman(secSec, ui.lang))}</span>` : ''}
+                ${secSec > 0 ? `<span>• ${esc(formatSecToHuman(secSec, ui.lang))}</span>` : ''}
                 ${
                   !isShowMode
-                    ? `<div class="no-print" style="display:flex;gap:3px;margin-left:4px;">
-                        <button class="btn btn-sm btn-ghost" data-action="add-mc-in-section" data-section-id="${esc(sec.id)}" title="${esc(t('addMCBtn'))}">🎤</button>
+                    ? `<div class="section-action-btns">
+                        <button class="btn btn-sm btn-ghost" data-action="add-mc-in-section" data-section-id="${esc(sec.id)}" title="${esc(t('addMCBtn'))}">${icon('mic', 13)}</button>
                         <button class="btn btn-sm btn-ghost" data-action="add-break-in-section" data-section-id="${esc(sec.id)}" title="${esc(t('addBreakBtn'))}">⏸</button>
                         <button class="btn btn-sm btn-ghost" data-action="move-section-up" data-section-id="${esc(sec.id)}" ${secIdx === 0 ? 'disabled' : ''} title="${esc(t('moveSectionUp'))}">↑</button>
                         <button class="btn btn-sm btn-ghost" data-action="move-section-down" data-section-id="${esc(sec.id)}" ${secIdx === project.sections.length - 1 ? 'disabled' : ''} title="${esc(t('moveSectionDown'))}">↓</button>
@@ -531,7 +756,7 @@ function renderCanvas(t) {
         </tr>
       `;
 
-      if (sec.collapsed) {
+      if (sec.collapsed && !hasSearch) {
         return `<tbody data-section-id="${esc(sec.id)}">${sectionHeaderRow}</tbody>`;
       }
 
@@ -540,7 +765,7 @@ function renderCanvas(t) {
           ? `<tr class="empty-section-row" data-section-dropzone="${esc(sec.id)}"><td colspan="${totalCols}">${esc(t('dropHereHint'))}</td></tr>`
           : visibleItems
               .map((item) => {
-                const meta = flatMeta.get(item.id);
+                const meta = flatMap.get(item.id);
                 const clock = addSecondsToClock(project.meta.startTime, meta.startOffsetSec);
                 const isSelected = !isShowMode && ui.selectedItemIds.has(item.id);
                 const isOnAir = player.state.activeItemId === item.id && player.state.status !== 'idle';
@@ -556,7 +781,20 @@ function renderCanvas(t) {
                   const specs = (song.specIds || []).map((id) => specMap.get(id)).filter(Boolean);
                   const links = song.links || [];
                   const audioStatus = player.getSongAudioStatus(song);
-                  const isThisPlaying = isOnAir && player.state.hasAudio && (player.state.status === 'playing' || player.state.status === 'fading');
+                  const isThisPlaying =
+                    isOnAir &&
+                    player.state.hasAudio &&
+                    (player.state.status === 'playing' || player.state.status === 'fading');
+
+                  const eqActive = hasActiveEqModification(song.audioEq);
+                  const volPct = Math.round((song.audioVolume ?? 1) * 100);
+                  const hasCustomDsp = eqActive || volPct !== 100;
+                  const dspLabel = [
+                    eqActive ? 'EQ' : '',
+                    volPct !== 100 ? `${volPct}%` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
 
                   const isAssignOpen = !isShowMode && ui.openAssignItemId === item.id;
                   const isLinkOpen = !isShowMode && ui.openLinkItemId === item.id;
@@ -567,13 +805,13 @@ function renderCanvas(t) {
                     const shortName = audioStatus.fileName.split('/').pop();
                     audioChipHtml = `
                       <span class="audio-chip ${isThisPlaying ? 'playing' : ''}" title="${esc(audioStatus.fileName)} (${esc(audioStatus.source === 'folder' ? t('audioSourceFolder') : t('audioSourceBlob'))})">
-                        <button type="button" class="audio-play-mini no-print" data-action="play-cue-item" data-item-id="${esc(item.id)}" title="${esc(t('playCueBtn'))}">
+                        <button type="button" class="audio-play-mini" data-action="play-cue-item" data-item-id="${esc(item.id)}" title="${esc(t('playCueBtn'))}">
                           ${isThisPlaying ? '⏸' : '▶'}
                         </button>
-                        <span class="audio-file-name">🎵 ${esc(shortName)}</span>
+                        <span class="audio-file-name">${esc(shortName)}</span>
                         ${
                           !isShowMode
-                            ? `<button type="button" class="chip-remove no-print" data-action="detach-song-audio" data-song-id="${esc(song.id)}">×</button>`
+                            ? `<button type="button" class="chip-remove" data-action="detach-song-audio" data-song-id="${esc(song.id)}">×</button>`
                             : ''
                         }
                       </span>
@@ -582,11 +820,11 @@ function renderCanvas(t) {
                     const shortName = audioStatus.fileName.split('/').pop();
                     audioChipHtml = `
                       <span class="audio-chip warn" title="${esc(audioStatus.source === 'needs_permission' ? t('audioNeedsPerm') : t('audioMissingFile'))}">
-                        <button type="button" class="audio-play-mini no-print" data-action="open-audio-manager">🔓</button>
+                        <button type="button" class="audio-play-mini" data-action="open-audio-manager">${icon('lock', 10)}</button>
                         <span class="audio-file-name">${esc(shortName)}</span>
                         ${
                           !isShowMode
-                            ? `<button type="button" class="chip-remove no-print" data-action="detach-song-audio" data-song-id="${esc(song.id)}">×</button>`
+                            ? `<button type="button" class="chip-remove" data-action="detach-song-audio" data-song-id="${esc(song.id)}">×</button>`
                             : ''
                         }
                       </span>
@@ -605,11 +843,11 @@ function renderCanvas(t) {
                           <div class="cue-select-row">
                             ${
                               !isShowMode
-                                ? `<input type="checkbox" class="cue-checkbox no-print" data-action="toggle-select" data-item-id="${esc(item.id)}" ${isSelected ? 'checked' : ''} />
-                                   <span class="drag-grip no-print">⋮⋮</span>`
+                                ? `<input type="checkbox" class="cue-checkbox" data-action="toggle-select" data-item-id="${esc(item.id)}" ${isSelected ? 'checked' : ''} />
+                                   <span class="drag-grip">⋮⋮</span>`
                                 : ''
                             }
-                            <span class="cue-number">${esc(t('songNumberPrefix'))}${meta.songNo}</span>
+                            <span class="cue-number">${esc(t('songNumberPrefix'))}${meta.songNumber}</span>
                           </div>
                           ${isOnAir ? `<span class="live-pill on-air">ON AIR</span>` : ''}
                           ${!isOnAir && isStandby && isShowMode ? `<span class="live-pill standby">NEXT</span>` : ''}
@@ -634,12 +872,12 @@ function renderCanvas(t) {
                                     (a) => `
                                     <span class="chip chip-artist" style="--chip-color:${esc(a.color)}">
                                       <span title="${esc(a.name)}">${esc(a.name)}</span>
-                                      ${!isShowMode ? `<button class="chip-remove no-print" data-action="remove-song-tag" data-song-id="${esc(song.id)}" data-category="artists" data-asset-id="${esc(a.id)}">×</button>` : ''}
+                                      ${!isShowMode ? `<button class="chip-remove" data-action="remove-song-tag" data-song-id="${esc(song.id)}" data-category="artists" data-asset-id="${esc(a.id)}">×</button>` : ''}
                                     </span>
                                   `
                                   )
                                   .join('')}
-                                ${!isShowMode ? `<button class="cell-add-mini no-print" data-action="toggle-assign-popover" data-item-id="${esc(item.id)}">+</button>` : ''}
+                                ${!isShowMode ? `<button class="cell-add-mini" data-action="toggle-assign-popover" data-item-id="${esc(item.id)}">+</button>` : ''}
                               </div>
                             </td>`
                           : ''
@@ -654,12 +892,12 @@ function renderCanvas(t) {
                                     (m) => `
                                     <span class="chip chip-musician" style="--chip-color:${esc(m.color)}">
                                       <span title="${esc(m.name)}">${esc(m.name)}</span>
-                                      ${!isShowMode ? `<button class="chip-remove no-print" data-action="remove-song-tag" data-song-id="${esc(song.id)}" data-category="musicians" data-asset-id="${esc(m.id)}">×</button>` : ''}
+                                      ${!isShowMode ? `<button class="chip-remove" data-action="remove-song-tag" data-song-id="${esc(song.id)}" data-category="musicians" data-asset-id="${esc(m.id)}">×</button>` : ''}
                                     </span>
                                   `
                                   )
                                   .join('')}
-                                ${!isShowMode ? `<button class="cell-add-mini no-print" data-action="toggle-assign-popover" data-item-id="${esc(item.id)}">+</button>` : ''}
+                                ${!isShowMode ? `<button class="cell-add-mini" data-action="toggle-assign-popover" data-item-id="${esc(item.id)}">+</button>` : ''}
                               </div>
                             </td>`
                           : ''
@@ -674,12 +912,12 @@ function renderCanvas(t) {
                                     (s) => `
                                     <span class="chip chip-spec" style="--chip-color:${esc(s.color)}">
                                       <span title="${esc(s.name)}">${esc(s.name)}</span>
-                                      ${!isShowMode ? `<button class="chip-remove no-print" data-action="remove-song-tag" data-song-id="${esc(song.id)}" data-category="specs" data-asset-id="${esc(s.id)}">×</button>` : ''}
+                                      ${!isShowMode ? `<button class="chip-remove" data-action="remove-song-tag" data-song-id="${esc(song.id)}" data-category="specs" data-asset-id="${esc(s.id)}">×</button>` : ''}
                                     </span>
                                   `
                                   )
                                   .join('')}
-                                ${!isShowMode ? `<button class="cell-add-mini no-print" data-action="toggle-assign-popover" data-item-id="${esc(item.id)}">+</button>` : ''}
+                                ${!isShowMode ? `<button class="cell-add-mini" data-action="toggle-assign-popover" data-item-id="${esc(item.id)}">+</button>` : ''}
                               </div>
                             </td>`
                           : ''
@@ -690,27 +928,37 @@ function renderCanvas(t) {
                           ? `<td class="col-bkt">
                               <div class="links-area">
                                 ${audioChipHtml}
+                                ${
+                                  hasCustomDsp
+                                    ? `<button type="button" class="dsp-badge-btn active" data-action="open-eq" data-song-id="${esc(song.id)}" title="${esc(t('eqTitle'))}">
+                                        ${icon('sliders', 11)} <span>${esc(dspLabel)}</span>
+                                      </button>`
+                                    : ''
+                                }
                                 ${links
                                   .map((lnk) => {
                                     const lm = getLinkMeta(lnk.url, lnk.label);
                                     return `
                                       <span class="link-chip ${lm.kindClass}">
                                         <a href="${esc(lnk.url)}" target="_blank" rel="noopener noreferrer" title="${esc(t('openLink'))}: ${esc(lnk.url)}">
-                                          <span>${lm.icon}</span>
+                                          <span class="link-tag-pill">${lm.tag}</span>
                                           <span>${esc(lm.displayLabel)}</span>
                                           <span class="link-ext">↗</span>
                                         </a>
-                                        ${!isShowMode ? `<button class="chip-remove no-print" data-action="remove-song-link" data-song-id="${esc(song.id)}" data-link-id="${esc(lnk.id)}">×</button>` : ''}
+                                        ${!isShowMode ? `<button class="chip-remove" data-action="remove-song-link" data-song-id="${esc(song.id)}" data-link-id="${esc(lnk.id)}">×</button>` : ''}
                                       </span>
                                     `;
                                   })
                                   .join('')}
                                 ${
                                   !isShowMode
-                                    ? `<div class="cell-chips-row no-print">
-                                        <button class="cell-add-mini" data-action="toggle-audio-popover" data-item-id="${esc(item.id)}">${esc(t('attachAudioBtn'))}</button>
+                                    ? `<div class="cell-chips-row">
+                                        <button class="cell-add-mini" data-action="toggle-audio-popover" data-item-id="${esc(item.id)}">${icon('music', 11)} ${esc(t('attachAudioBtn'))}</button>
+                                        <button class="cell-add-mini" data-action="open-eq" data-song-id="${esc(song.id)}">${icon('sliders', 11)} ${esc(t('eqBtn'))}</button>
                                         <button class="cell-add-mini" data-action="toggle-link-popover" data-item-id="${esc(item.id)}">${esc(t('addLinkBtn'))}</button>
                                       </div>`
+                                    : audioStatus.playable && !hasCustomDsp
+                                    ? `<button type="button" class="dsp-badge-btn" data-action="open-eq" data-song-id="${esc(song.id)}">${icon('sliders', 11)} EQ</button>`
                                     : ''
                                 }
                               </div>
@@ -736,24 +984,24 @@ function renderCanvas(t) {
                                   data-edit-song-notes="${esc(song.id)}">${esc(song.notes || '')}</textarea>
                       </td>
 
-                      <td class="col-actions no-print">
+                      <td class="col-actions">
                         <div class="cue-row-actions">
                           ${
                             isShowMode
-                              ? `<button class="btn btn-sm btn-primary" data-action="play-cue-item" data-item-id="${esc(item.id)}" title="${esc(t('playCueBtn'))}">▶</button>
+                              ? `<button class="btn btn-sm btn-primary" data-action="play-cue-item" data-item-id="${esc(item.id)}" title="${esc(t('playCueBtn'))}">${icon('play', 12)}</button>
                                  <button class="btn btn-sm btn-ghost" data-action="set-standby-item" data-item-id="${esc(item.id)}" title="${esc(t('setStandbyBtn'))}">◎</button>`
-                              : `<button class="btn btn-sm btn-ghost" data-action="toggle-assign-popover" data-item-id="${esc(item.id)}" title="${esc(t('assignTagBtn'))}">＋</button>
-                                 <button class="btn btn-sm btn-ghost" data-action="return-to-pool" data-item-id="${esc(item.id)}" title="${esc(t('returnToPool'))}">↩</button>`
+                              : `<button class="btn btn-sm btn-ghost" data-action="toggle-assign-popover" data-item-id="${esc(item.id)}" title="${esc(t('assignTagBtn'))}">${icon('plus', 13)}</button>
+                                 <button class="btn btn-sm btn-ghost" data-action="return-to-pool" data-item-id="${esc(item.id)}" title="${esc(t('returnToPool'))}">${icon('returnPool', 13)}</button>`
                           }
                         </div>
                       </td>
                     </tr>
                   `;
 
-                  const folderFiles = player.getFolderFileNames();
+                  const folderFiles = isAudioOpen ? player.getFolderFileNames() : [];
                   const popoverRow =
                     isAssignOpen || isLinkOpen || isAudioOpen
-                      ? `<tr class="popover-row no-print">
+                      ? `<tr class="popover-row">
                           <td colspan="${totalCols}">
                             ${isAssignOpen ? renderAssignPopover(song, project.assets, t) : ''}
                             ${
@@ -769,7 +1017,10 @@ function renderCanvas(t) {
                               isAudioOpen
                                 ? `<div class="audio-popover">
                                     <button type="button" class="btn btn-sm btn-primary" data-action="pick-single-audio" data-song-id="${esc(song.id)}">
-                                      🎵 ${esc(t('pickSingleAudioBtn'))}
+                                      ${icon('music', 13)} ${esc(t('pickSingleAudioBtn'))}
+                                    </button>
+                                    <button type="button" class="btn btn-sm" data-action="open-eq" data-song-id="${esc(song.id)}">
+                                      ${icon('sliders', 13)} ${esc(t('eqTitle'))}
                                     </button>
                                     ${
                                       folderFiles.length > 0
@@ -783,7 +1034,7 @@ function renderCanvas(t) {
                                                )
                                                .join('')}
                                            </select>`
-                                        : `<button type="button" class="btn btn-sm" data-action="open-audio-manager">📂 ${esc(t('linkFolderBtn'))}</button>`
+                                        : `<button type="button" class="btn btn-sm" data-action="open-audio-manager">${icon('folder', 13)} ${esc(t('linkFolderBtn'))}</button>`
                                     }
                                   </div>`
                                 : ''
@@ -814,8 +1065,8 @@ function renderCanvas(t) {
                         <div class="cue-select-row">
                           ${
                             !isShowMode
-                              ? `<input type="checkbox" class="cue-checkbox no-print" data-action="toggle-select" data-item-id="${esc(item.id)}" ${isSelected ? 'checked' : ''} />
-                                 <span class="drag-grip no-print">⋮⋮</span>`
+                              ? `<input type="checkbox" class="cue-checkbox" data-action="toggle-select" data-item-id="${esc(item.id)}" ${isSelected ? 'checked' : ''} />
+                                 <span class="drag-grip">⋮⋮</span>`
                               : ''
                           }
                           <span class="cue-number ${isMC ? 'mc-num' : 'break-num'}">${isMC ? 'MC' : 'BRK'}</span>
@@ -869,11 +1120,11 @@ function renderCanvas(t) {
                       }
                     </td>
 
-                    <td class="col-actions no-print">
+                    <td class="col-actions">
                       <div class="cue-row-actions">
                         ${
                           isShowMode
-                            ? `<button class="btn btn-sm btn-primary" data-action="play-cue-item" data-item-id="${esc(item.id)}" title="${esc(t('playCueBtn'))}">▶</button>
+                            ? `<button class="btn btn-sm btn-primary" data-action="play-cue-item" data-item-id="${esc(item.id)}" title="${esc(t('playCueBtn'))}">${icon('play', 12)}</button>
                                <button class="btn btn-sm btn-ghost" data-action="set-standby-item" data-item-id="${esc(item.id)}" title="${esc(t('setStandbyBtn'))}">◎</button>`
                             : `<button class="btn btn-sm btn-ghost btn-danger" data-action="delete-canvas-item" data-item-id="${esc(item.id)}" title="${esc(t('deleteItem'))}">✕</button>`
                         }
@@ -888,51 +1139,68 @@ function renderCanvas(t) {
     })
     .join('');
 
-  // Preserve vertical & horizontal scroll positions of canvas before re-rendering
-  const savedCanvasScrollTop = elCanvas.scrollTop;
+  const finalBodiesHtml =
+    hasSearch && totalVisibleRows === 0
+      ? `<tbody><tr class="empty-section-row"><td colspan="${totalCols}">${esc(t('noSearchMatches'))}</td></tr></tbody>`
+      : tableBodiesHtml;
+
+  // Preserve scroll & canvas search focus
   const prevTableWrap = elCanvas.querySelector('.table-scroll-wrap');
-  const savedTableScrollLeft = prevTableWrap ? prevTableWrap.scrollLeft : 0;
+  const savedScrollTop = prevTableWrap ? prevTableWrap.scrollTop : 0;
+  const savedScrollLeft = prevTableWrap ? prevTableWrap.scrollLeft : 0;
+  const activeEl = document.activeElement;
+  const wasCanvasSearchFocused = activeEl && activeEl.id === 'canvas-search-input';
+  const canvasSearchCursor = wasCanvasSearchFocused ? activeEl.selectionStart : null;
 
   elCanvas.innerHTML = `
-    <div class="print-only-header">
-      <h1 style="margin:0 0 4px;font-size:18px;">${esc(project.meta.title)}</h1>
-      <div style="font-size:12px;color:#444;">
-        ${esc(project.meta.subtitle || '')} • ${stats.queuedSongs} ${esc(t('sectionSongsCount'))} • ${esc(formatSecToHuman(stats.totalSec, ui.lang))}
-        ${stats.estimatedEnd ? ` (${esc(project.meta.startTime)}–${esc(stats.estimatedEnd)})` : ''}
-      </div>
-    </div>
-
     ${showBannerHtml}
 
-    <div class="canvas-toolbar no-print">
-      <div class="role-tabs">
-        ${roleTabs
-          .map(
-            (rt) => `
-            <button class="role-tab ${ui.roleView === rt.id ? 'active' : ''}" data-action="switch-role-view" data-view="${rt.id}">
-              ${esc(rt.label)}
-            </button>
-          `
-          )
-          .join('')}
-        ${
-          ui.roleView === 'artist'
-            ? `<select class="artist-filter-select" id="artist-filter-select">
-                <option value="all" ${ui.artistFilterId === 'all' ? 'selected' : ''}>${esc(t('allArtistsFilter'))}</option>
-                ${project.assets.artists
-                  .map(
-                    (a) =>
-                      `<option value="${esc(a.id)}" ${ui.artistFilterId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`
-                  )
-                  .join('')}
-              </select>`
-            : ''
-        }
+    <div class="canvas-toolbar">
+      <div class="canvas-toolbar-left">
+        <div class="role-tabs">
+          ${roleTabs
+            .map(
+              (rt) => `
+              <button class="role-tab ${ui.roleView === rt.id ? 'active' : ''}" data-action="switch-role-view" data-view="${rt.id}">
+                ${esc(rt.label)}
+              </button>
+            `
+            )
+            .join('')}
+          ${
+            ui.roleView === 'artist'
+              ? `<select class="artist-filter-select" id="artist-filter-select">
+                  <option value="all" ${ui.artistFilterId === 'all' ? 'selected' : ''}>${esc(t('allArtistsFilter'))}</option>
+                  ${project.assets.artists
+                    .map(
+                      (a) =>
+                        `<option value="${esc(a.id)}" ${ui.artistFilterId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`
+                    )
+                    .join('')}
+                </select>`
+              : ''
+          }
+        </div>
+
+        <div class="canvas-search-wrap">
+          <span class="search-icon">${icon('search', 13)}</span>
+          <input class="input input-with-icon canvas-search-input" id="canvas-search-input" type="search" value="${esc(ui.canvasSearch)}" placeholder="${esc(t('searchCanvasPlaceholder'))}" />
+          ${
+            hasSearch
+              ? `<button type="button" class="search-clear-btn" data-action="clear-canvas-search" title="${esc(t('clearSearch'))}">×</button>`
+              : ''
+          }
+        </div>
       </div>
 
       ${
         !isShowMode
           ? `<div class="canvas-actions">
+              <div class="btn-group-tight">
+                <button class="btn btn-sm btn-icon" data-action="undo" ${store.history.length === 0 ? 'disabled' : ''} title="${esc(t('undo'))} (Ctrl/Cmd+Z)">${icon('undo', 14)}</button>
+                <button class="btn btn-sm btn-icon" data-action="redo" ${store.future.length === 0 ? 'disabled' : ''} title="${esc(t('redo'))} (Ctrl/Cmd+Shift+Z)">${icon('redo', 14)}</button>
+              </div>
+              <span class="toolbar-divider"></span>
               <button class="btn btn-sm" data-action="add-section">${esc(t('addSectionBtn'))}</button>
               <button class="btn btn-sm" data-action="add-mc">${esc(t('addMCBtn'))}</button>
               <button class="btn btn-sm" data-action="add-break">${esc(t('addBreakBtn'))}</button>
@@ -940,8 +1208,12 @@ function renderCanvas(t) {
               <button class="btn btn-sm btn-ghost" data-action="collapse-all" title="${esc(t('collapseAll'))}">⊟</button>
             </div>`
           : `<div class="canvas-actions">
-              <button class="btn btn-sm btn-ghost" data-action="expand-all" title="${esc(t('expandAll'))}">⊞ ${esc(t('expandAll'))}</button>
-              <button class="btn btn-sm btn-ghost" data-action="collapse-all" title="${esc(t('collapseAll'))}">⊟ ${esc(t('collapseAll'))}</button>
+              <label class="checkbox-row toolbar-toggle">
+                <input type="checkbox" id="toggle-stage-zoom" ${ui.stageZoom ? 'checked' : ''} />
+                <span>${esc(t('stageZoomLabel'))}</span>
+              </label>
+              <button class="btn btn-sm btn-ghost" data-action="expand-all" title="${esc(t('expandAll'))}">⊞</button>
+              <button class="btn btn-sm btn-ghost" data-action="collapse-all" title="${esc(t('collapseAll'))}">⊟</button>
             </div>`
       }
     </div>
@@ -953,25 +1225,33 @@ function renderCanvas(t) {
             <tr>
               <th class="col-no">${esc(t('colNo'))}</th>
               <th class="col-title">${esc(t('colItem'))}</th>
-              ${showArtistsCol ? `<th class="col-artists">🎤 ${esc(t('colArtists'))}</th>` : ''}
-              ${showBandCol ? `<th class="col-band">🎸 ${esc(t('colBand'))}</th>` : ''}
-              ${showTechCol ? `<th class="col-tech">⚙️ ${esc(t('colTech'))}</th>` : ''}
-              ${showBktCol ? `<th class="col-bkt">🎧 ${esc(t('colBkt'))}</th>` : ''}
-              <th class="col-time">⏱ ${esc(t('colTime'))}</th>
-              <th class="col-notes">📝 ${esc(t('colNotes'))}</th>
-              <th class="col-actions no-print"></th>
+              ${showArtistsCol ? `<th class="col-artists">${esc(t('colArtists'))}</th>` : ''}
+              ${showBandCol ? `<th class="col-band">${esc(t('colBand'))}</th>` : ''}
+              ${showTechCol ? `<th class="col-tech">${esc(t('colTech'))}</th>` : ''}
+              ${showBktCol ? `<th class="col-bkt">${esc(t('colBkt'))}</th>` : ''}
+              <th class="col-time">${esc(t('colTime'))}</th>
+              <th class="col-notes">${esc(t('colNotes'))}</th>
+              <th class="col-actions"></th>
             </tr>
           </thead>
-          ${tableBodiesHtml}
+          ${finalBodiesHtml}
         </table>
       </div>
     </div>
   `;
 
-  elCanvas.scrollTop = savedCanvasScrollTop;
   const newTableWrap = elCanvas.querySelector('.table-scroll-wrap');
   if (newTableWrap) {
-    newTableWrap.scrollLeft = savedTableScrollLeft;
+    newTableWrap.scrollTop = savedScrollTop;
+    newTableWrap.scrollLeft = savedScrollLeft;
+  }
+
+  if (wasCanvasSearchFocused) {
+    const inp = document.getElementById('canvas-search-input');
+    if (inp) {
+      inp.focus();
+      if (canvasSearchCursor !== null) inp.setSelectionRange(canvasSearchCursor, canvasSearchCursor);
+    }
   }
 }
 
@@ -1002,7 +1282,7 @@ function renderAssignPopover(song, assets, t) {
   };
 
   return `
-    <div class="assign-popover no-print">
+    <div class="assign-popover">
       ${renderGroup(t('assignArtists'), 'artists', assets.artists, song.artistIds)}
       ${renderGroup(t('assignMusicians'), 'musicians', assets.musicians, song.musicianIds)}
       ${renderGroup(t('assignSpecs'), 'specs', assets.specs, song.specIds)}
@@ -1029,35 +1309,67 @@ function renderMultiSelectBar(t) {
         .map((s) => `<option value="${esc(s.id)}">${esc(s.title)}</option>`)
         .join('')}
     </select>
-    <button class="btn btn-sm" data-action="remove-selected">↩ ${esc(t('removeSelectedToPool'))}</button>
+    <button class="btn btn-sm" data-action="remove-selected">${icon('returnPool', 13)} ${esc(t('removeSelectedToPool'))}</button>
     <button class="btn btn-sm" data-action="clear-selection">${esc(t('clearSelection'))}</button>
   `;
 }
 
-function renderPlayerDock(t = createTranslator(store.ui.lang)) {
+// ============================================================
+// PLAYER DOCK & FLOATING MINI-PLAYER (Background Uninterrupted + Zero Slider Drop)
+// ============================================================
+
+function formatRemainingInfo(elapsed, duration, isPlaying, t) {
+  if (duration <= 0) {
+    return { text: '--:--', cls: '' };
+  }
+  const diff = duration - elapsed;
+  if (diff < -0.5) {
+    // OVERTIME!
+    const overSec = Math.abs(diff);
+    return {
+      text: `+${formatPlayerTime(overSec)} ${t('overtimeBadge')}`,
+      cls: 'overtime',
+    };
+  }
+  const remaining = Math.max(0, diff);
+  let cls = '';
+  if (isPlaying) {
+    if (remaining <= 10) cls = 'danger';
+    else if (remaining <= 30) cls = 'warn';
+  }
+  return {
+    text: `-${formatPlayerTime(remaining)}`,
+    cls,
+  };
+}
+
+function renderPlayerDock(t = createTranslator(store.ui.lang), computed = null) {
   const ps = player.state;
   const shouldShow = store.ui.mode === 'show' || ps.activeItemId !== null;
-  elAppShell.classList.toggle('has-player', shouldShow);
+  // Auto behavior: Floating Mini-Player in Edit Mode, Full Deck in Show Mode (user can toggle anytime)
+  const showFloatingMini =
+    shouldShow &&
+    (store.ui.playerCollapsed === null ? store.ui.mode !== 'show' : Boolean(store.ui.playerCollapsed));
+
+  elAppShell.classList.toggle('has-player', shouldShow && !showFloatingMini);
+  elPlayerDock.classList.toggle('is-floating-mini', showFloatingMini);
+
   if (!shouldShow) {
     elPlayerDock.classList.add('hidden');
     elPlayerDock.innerHTML = '';
+    stopVuLoop();
     return;
   }
 
   elPlayerDock.classList.remove('hidden');
-  const active = getItemSummary(ps.activeItemId);
+  const active = getItemSummary(ps.activeItemId, computed);
   const isPlaying = ps.status === 'playing' || ps.status === 'live_cue' || ps.status === 'fading';
   const duration = ps.duration > 0 ? ps.duration : 0;
   const elapsed = ps.currentTime || 0;
-  const remaining = duration > 0 ? Math.max(0, duration - elapsed) : null;
-  const remainClass =
-    remaining !== null && isPlaying
-      ? remaining <= 10
-        ? 'danger'
-        : remaining <= 30
-        ? 'warn'
-        : ''
-      : '';
+  const rem = formatRemainingInfo(elapsed, duration, isPlaying, t);
+
+  const activeSong = ps.activeSongId ? store.getSongById(ps.activeSongId) : null;
+  const eqActive = activeSong ? hasActiveEqModification(activeSong.audioEq) : false;
 
   const statusTag =
     ps.status === 'fading'
@@ -1072,112 +1384,772 @@ function renderPlayerDock(t = createTranslator(store.ui.lang)) {
       ? '<span class="live-pill standby">PAUSED</span>'
       : '';
 
-  elPlayerDock.innerHTML = `
-    <div class="player-progress-row">
-      <div class="player-time-readout" title="${esc(t('elapsedLabel'))}">${esc(formatPlayerTime(elapsed))}</div>
-      <input type="range"
-             class="player-seek"
-             id="player-seek-slider"
-             min="0"
-             max="${duration > 0 ? duration.toFixed(1) : 100}"
-             step="0.2"
-             value="${duration > 0 ? Math.min(elapsed, duration).toFixed(1) : 0}"
-             ${!ps.hasAudio || duration <= 0 ? 'disabled' : ''} />
-      <div class="player-time-readout remaining ${remainClass}" title="${esc(t('remainingLabel'))}">
-        ${remaining !== null ? `-${esc(formatPlayerTime(remaining))}` : '--:--'}
-      </div>
-    </div>
-
-    <div class="player-controls-row">
-      <div class="player-track-info">
-        <div class="player-track-title">
-          ${statusTag}
-          <span>${active ? `${esc(active.badge)} ${esc(active.title)}` : esc(t('noActiveCue'))}</span>
+  if (showFloatingMini) {
+    elPlayerDock.innerHTML = `
+      <div class="mini-player-inner">
+        <div class="mini-player-top">
+          <div class="mini-status-dot ${isPlaying ? 'live' : ''}"></div>
+          <button type="button" class="mini-track-jump" data-action="jump-to-active-cue" title="${esc(t('miniPlayerJump'))}">
+            <span class="mini-track-badge">${active ? esc(active.badge) : '♪'}</span>
+            <span class="mini-track-name">${active ? esc(active.title) : esc(t('noActiveCue'))}</span>
+          </button>
+          <span class="mini-remaining ${rem.cls}" id="player-remaining-readout">${esc(rem.text)}</span>
         </div>
-        <div class="player-track-sub">
-          ${ps.error ? `⚠️ ${esc(ps.error)}` : active && active.meta ? esc(active.meta) : esc(t('autoStopNote'))}
+
+        <div class="mini-progress-bar">
+          <div class="mini-progress-fill" id="mini-progress-fill" style="width:${duration > 0 ? Math.min(100, (elapsed / duration) * 100).toFixed(1) : 0}%"></div>
+        </div>
+
+        <div class="mini-player-controls">
+          <div class="mini-vu-wrap" title="Output Level">
+            <div class="vu-meter-track mini"><div class="vu-meter-fill" id="vu-meter-fill"></div></div>
+          </div>
+
+          <div class="mini-btn-group">
+            <button type="button" class="deck-btn deck-btn-sm deck-btn-play" data-action="player-toggle" title="${isPlaying ? esc(t('pauseBtn')) : esc(t('playBtn'))}">
+              ${isPlaying ? icon('pause', 13) : icon('play', 13)}
+            </button>
+            <button type="button" class="deck-btn deck-btn-sm deck-btn-fade" data-action="player-fade" ${!ps.hasAudio || !isPlaying ? 'disabled' : ''} title="${esc(t('fadeOutBtn'))} (${ps.fadeDurationSec}s)">
+              Fade
+            </button>
+            <button type="button" class="deck-btn deck-btn-sm" data-action="player-stop" ${!ps.activeItemId ? 'disabled' : ''} title="${esc(t('stopBtn'))}">
+              ${icon('stop', 12)}
+            </button>
+            ${
+              ps.activeSongId
+                ? `<button type="button" class="deck-btn deck-btn-sm ${eqActive ? 'deck-btn-eq-on' : ''}" data-action="open-eq" data-song-id="${esc(ps.activeSongId)}" title="${esc(t('eqTitle'))}">
+                    ${icon('sliders', 12)} EQ
+                  </button>`
+                : ''
+            }
+            <button type="button" class="deck-btn deck-btn-sm deck-btn-jump" data-action="jump-to-active-cue" title="${esc(t('miniPlayerJump'))}">
+              ${icon('target', 12)} <span>${esc(t('miniPlayerJump'))}</span>
+            </button>
+            <button type="button" class="deck-btn deck-btn-sm" data-action="toggle-player-collapse" title="${esc(t('miniPlayerExpand'))}">
+              ${icon('maximize', 12)}
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  } else {
+    elPlayerDock.innerHTML = `
+      <div class="player-progress-row">
+        <div class="player-time-readout" id="player-elapsed-readout" title="${esc(t('elapsedLabel'))}">${esc(formatPlayerTime(elapsed))}</div>
+        <input type="range"
+               class="player-seek"
+               id="player-seek-slider"
+               min="0"
+               max="${duration > 0 ? duration.toFixed(1) : 100}"
+               step="0.2"
+               value="${duration > 0 ? Math.min(elapsed, duration).toFixed(1) : 0}"
+               ${!ps.hasAudio || duration <= 0 ? 'disabled' : ''} />
+        <div class="vu-meter-wrap" title="Output Level">
+          <div class="vu-meter-track"><div class="vu-meter-fill" id="vu-meter-fill"></div></div>
+        </div>
+        <div class="player-time-readout remaining ${rem.cls}" id="player-remaining-readout" title="${esc(t('remainingLabel'))}">
+          ${esc(rem.text)}
         </div>
       </div>
 
-      <div class="player-transport">
-        <button type="button" class="deck-btn deck-btn-play" data-action="player-toggle">
-          ${isPlaying ? `⏸ ${esc(t('pauseBtn'))}` : `▶ ${esc(t('playBtn'))}`}
-        </button>
-        <button type="button" class="deck-btn" data-action="player-stop" ${!ps.activeItemId ? 'disabled' : ''}>
-          ⏹ ${esc(t('stopBtn'))}
-        </button>
-        <button type="button" class="deck-btn deck-btn-fade" data-action="player-fade" ${!ps.hasAudio || !isPlaying ? 'disabled' : ''}>
-          🔉 ${esc(t('fadeOutBtn'))}
-        </button>
-        <button type="button" class="deck-btn" data-action="player-go" ${!ps.standbyItemId ? 'disabled' : ''}>
-          ⏭ ${esc(t('goBtn'))}
-        </button>
-      </div>
+      <div class="player-controls-row">
+        <div class="player-track-info">
+          <div class="player-track-title">
+            ${statusTag}
+            <button type="button" class="player-title-jump-btn" data-action="jump-to-active-cue" ${!ps.activeItemId ? 'disabled' : ''} title="${esc(t('miniPlayerJump'))}">
+              ${active ? `${esc(active.badge)} ${esc(active.title)}` : esc(t('noActiveCue'))}
+            </button>
+          </div>
+          <div class="player-track-sub">
+            ${ps.error ? `⚠ ${esc(ps.error)}` : active && active.meta ? esc(active.meta) : esc(t('autoStopNote'))}
+          </div>
+        </div>
 
-      <div class="player-right">
-        ${
-          ps.hasAudio
-            ? `<label class="vol-group">
-                <span>${esc(t('songVolLabel'))}</span>
-                <input type="range" class="vol-slider" id="player-song-vol" min="0" max="1" step="0.02" value="${ps.songVolume.toFixed(2)}" />
-                <span>${Math.round(ps.songVolume * 100)}%</span>
-              </label>`
-            : ''
-        }
-        <label class="vol-group">
-          <span>🔊 ${esc(t('masterVolLabel'))}</span>
-          <input type="range" class="vol-slider" id="player-master-vol" min="0" max="1" step="0.02" value="${ps.masterVolume.toFixed(2)}" />
-          <span>${Math.round(ps.masterVolume * 100)}%</span>
-        </label>
-        <label class="checkbox-row" style="color:#cbd5e1;font-size:11.5px;">
-          <input type="checkbox" id="player-spacebar-arm" ${ps.spacebarArmed ? 'checked' : ''} />
-          <span>${esc(t('spacebarArmLabel'))}</span>
-        </label>
+        <div class="player-transport">
+          <button type="button" class="deck-btn deck-btn-play" data-action="player-toggle">
+            ${isPlaying ? `${icon('pause', 14)} ${esc(t('pauseBtn'))}` : `${icon('play', 14)} ${esc(t('playBtn'))}`}
+          </button>
+          <button type="button" class="deck-btn" data-action="player-stop" ${!ps.activeItemId ? 'disabled' : ''}>
+            ${icon('stop', 13)} ${esc(t('stopBtn'))}
+          </button>
+          <div class="fade-btn-combo">
+            <button type="button" class="deck-btn deck-btn-fade" data-action="player-fade" ${!ps.hasAudio || !isPlaying ? 'disabled' : ''}>
+              ${esc(t('fadeOutBtn'))} ${ps.fadeDurationSec}s
+            </button>
+            <select class="fade-dur-select" id="player-fade-dur" title="Fade duration">
+              <option value="2" ${ps.fadeDurationSec === 2 ? 'selected' : ''}>2s</option>
+              <option value="3" ${ps.fadeDurationSec === 3 ? 'selected' : ''}>3s</option>
+              <option value="5" ${ps.fadeDurationSec === 5 ? 'selected' : ''}>5s</option>
+            </select>
+          </div>
+          <button type="button" class="deck-btn" data-action="player-go" ${!ps.standbyItemId ? 'disabled' : ''}>
+            ${icon('skipForward', 13)} ${esc(t('goBtn'))}
+          </button>
+          ${
+            ps.activeSongId
+              ? `<button type="button" class="deck-btn ${eqActive ? 'deck-btn-eq-on' : ''}" data-action="open-eq" data-song-id="${esc(ps.activeSongId)}" title="${esc(t('eqTitle'))}">
+                  ${icon('sliders', 13)} EQ
+                </button>`
+              : ''
+          }
+        </div>
+
+        <div class="player-right">
+          ${
+            ps.hasAudio
+              ? `<label class="vol-group" title="${esc(t('eqTrackVolLabel'))}">
+                  <span>${esc(t('songVolLabel'))}</span>
+                  <input type="range" class="vol-slider" id="player-song-vol" min="0" max="1.5" step="0.02" value="${ps.songVolume.toFixed(2)}" />
+                  <span class="vol-readout" id="player-song-vol-readout">${Math.round(ps.songVolume * 100)}%</span>
+                </label>`
+              : ''
+          }
+          <label class="vol-group">
+            <span>${icon('volume', 13)} ${esc(t('masterVolLabel'))}</span>
+            <input type="range" class="vol-slider" id="player-master-vol" min="0" max="1.25" step="0.02" value="${ps.masterVolume.toFixed(2)}" />
+            <span class="vol-readout" id="player-master-vol-readout">${Math.round(ps.masterVolume * 100)}%</span>
+          </label>
+
+          <div class="player-safety-toggles">
+            <label class="checkbox-row deck-check" title="${esc(t('safeGoLabel'))}">
+              <input type="checkbox" id="player-safe-go" ${ps.safeGoLock ? 'checked' : ''} />
+              <span>${icon('lock', 11)} ${esc(t('safeGoLabel'))}</span>
+            </label>
+            <label class="checkbox-row deck-check" title="${esc(t('shortcutsArmLabel'))}">
+              <input type="checkbox" id="player-spacebar-arm" ${ps.spacebarArmed ? 'checked' : ''} />
+              <span>${esc(t('shortcutsArmLabel'))}</span>
+            </label>
+          </div>
+
+          <button type="button" class="deck-btn deck-btn-icon" data-action="toggle-player-collapse" title="${esc(t('miniPlayerCollapse'))}">
+            ${icon('minimize', 13)}
+          </button>
+        </div>
       </div>
-    </div>
-  `;
+    `;
+  }
+
+  if (ps.hasAudio && (ps.status === 'playing' || ps.status === 'fading')) {
+    startVuLoop();
+  } else {
+    stopVuLoop();
+  }
 }
 
-function openAudioManagerModal() {
+// Fast DOM-only patch on timeupdate / volume drag (ZERO innerHTML destruction!)
+function patchPlayerDockTick() {
+  const ps = player.state;
   const t = createTranslator(store.ui.lang);
-  const supported = isFolderPickerSupported();
-  const files = player.getFolderFileNames();
+  const isPlaying = ps.status === 'playing' || ps.status === 'live_cue' || ps.status === 'fading';
+  const duration = ps.duration > 0 ? ps.duration : 0;
+  const elapsed = ps.currentTime || 0;
+  const rem = formatRemainingInfo(elapsed, duration, isPlaying, t);
+
+  const elElapsed = document.getElementById('player-elapsed-readout');
+  if (elElapsed) elElapsed.textContent = formatPlayerTime(elapsed);
+
+  const elRemaining = document.getElementById('player-remaining-readout');
+  if (elRemaining) {
+    elRemaining.textContent = rem.text;
+    elRemaining.classList.remove('warn', 'danger', 'overtime');
+    if (rem.cls) elRemaining.classList.add(rem.cls);
+  }
+
+  const elSeek = document.getElementById('player-seek-slider');
+  if (elSeek && !isUserSeeking && ps.hasAudio && duration > 0) {
+    elSeek.max = duration.toFixed(1);
+    elSeek.value = Math.min(elapsed, duration).toFixed(1);
+  }
+
+  const elMiniProg = document.getElementById('mini-progress-fill');
+  if (elMiniProg) {
+    elMiniProg.style.width = `${duration > 0 ? Math.min(100, (elapsed / duration) * 100).toFixed(1) : 0}%`;
+  }
+
+  const elSongVolRead = document.getElementById('player-song-vol-readout');
+  if (elSongVolRead) elSongVolRead.textContent = `${Math.round(ps.songVolume * 100)}%`;
+
+  const elMasterVolRead = document.getElementById('player-master-vol-readout');
+  if (elMasterVolRead) elMasterVolRead.textContent = `${Math.round(ps.masterVolume * 100)}%`;
+}
+
+function startVuLoop() {
+  if (vuRafId) return;
+  const tick = () => {
+    const fill = document.getElementById('vu-meter-fill');
+    if (!fill || !(player.state.status === 'playing' || player.state.status === 'fading')) {
+      if (fill) fill.style.width = '0%';
+      vuRafId = null;
+      return;
+    }
+    const { peak, clipping } = player.getOutputLevel();
+    fill.style.width = `${Math.round(peak * 100)}%`;
+    fill.classList.toggle('clipping', clipping);
+    vuRafId = requestAnimationFrame(tick);
+  };
+  vuRafId = requestAnimationFrame(tick);
+}
+
+function stopVuLoop() {
+  if (vuRafId) {
+    cancelAnimationFrame(vuRafId);
+    vuRafId = null;
+  }
+  const fill = document.getElementById('vu-meter-fill');
+  if (fill) {
+    fill.style.width = '0%';
+    fill.classList.remove('clipping');
+  }
+}
+
+// Jump straight back to the currently playing cue in its playlist!
+function jumpToActiveCue(targetItemId = player.state.activeItemId) {
+  if (!targetItemId) return;
+  const t = createTranslator(store.ui.lang);
+
+  // Close any open modal so user lands right back on the cue sheet
+  if (elModalRoot.innerHTML) closeModal();
+
+  // Locate the section & ensure it isn't collapsed or hidden by search/filter
+  let foundSec = null;
+  let foundEntry = store.getComputedView().flatMap.get(targetItemId);
+  if (!foundEntry) return;
+
+  foundSec = store.project.sections.find((s) => s.id === foundEntry.sectionId);
+  if (foundSec && foundSec.collapsed) {
+    store.updateSection(foundSec.id, { collapsed: false }, { recordHistory: false });
+  }
+
+  const needsResetView = store.ui.canvasSearch || store.ui.roleView !== 'all';
+  if (needsResetView) {
+    store.setUI({ canvasSearch: '', roleView: 'all', openTopMenu: null }, ['canvas', 'topbar']);
+  }
+
+  requestAnimationFrame(() => {
+    const row = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(targetItemId)}"]`);
+    if (row) {
+      row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      row.classList.remove('jump-highlight');
+      void row.offsetWidth;
+      row.classList.add('jump-highlight');
+      setTimeout(() => row.classList.remove('jump-highlight'), 1400);
+    }
+  });
+
+  const label = foundEntry.songNumber ? `#${foundEntry.songNumber}` : foundEntry.item.type.toUpperCase();
+  showToast(t('toastJumpedToCue', { cue: label }));
+}
+
+// ============================================================
+// 4-BAND PARAMETRIC EQ & PER-TRACK VOLUME MODAL (Real-Time Canvas)
+// ============================================================
+
+function freqToLogSlider(freq) {
+  const min = Math.log10(20);
+  const max = Math.log10(20000);
+  return ((Math.log10(Math.max(20, Math.min(20000, freq))) - min) / (max - min)) * 1000;
+}
+
+function logSliderToFreq(val) {
+  const min = Math.log10(20);
+  const max = Math.log10(20000);
+  const f = Math.pow(10, min + (Number(val) / 1000) * (max - min));
+  return f >= 1000 ? Math.round(f / 10) * 10 : Math.round(f);
+}
+
+function formatFreq(freq) {
+  if (freq >= 1000) {
+    const k = freq / 1000;
+    return `${k >= 10 ? k.toFixed(1) : k.toFixed(2).replace(/\.?0+$/, '')} kHz`;
+  }
+  return `${Math.round(freq)} Hz`;
+}
+
+const BAND_COLORS = ['#38bdf8', '#34d399', '#fbbf24', '#f472b6'];
+
+function drawEqCanvas(canvas, eqObj) {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 560;
+  const h = canvas.clientHeight || 150;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  // Background
+  ctx.fillStyle = '#0b1120';
+  ctx.fillRect(0, 0, w, h);
+
+  const padL = 34;
+  const padR = 12;
+  const padT = 12;
+  const padB = 22;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const minLog = Math.log10(20);
+  const maxLog = Math.log10(20000);
+  const freqToX = (f) => padL + ((Math.log10(f) - minLog) / (maxLog - minLog)) * plotW;
+  const dbToY = (db) => padT + ((15 - db) / 30) * plotH; // +15dB top .. -15dB bottom
+
+  // Grid lines (Frequencies)
+  const gridFreqs = [30, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 16000];
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+  ctx.lineWidth = 1;
+  ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillStyle = '#64748b';
+  ctx.textAlign = 'center';
+
+  for (const f of gridFreqs) {
+    const x = freqToX(f);
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    if ([50, 100, 200, 500, 1000, 2000, 5000, 10000].includes(f)) {
+      ctx.fillText(f >= 1000 ? `${f / 1000}k` : String(f), x, h - 6);
+    }
+  }
+
+  // Grid lines (dB)
+  ctx.textAlign = 'right';
+  for (const db of [-12, -6, 0, 6, 12]) {
+    const y = dbToY(db);
+    ctx.strokeStyle = db === 0 ? 'rgba(148, 163, 184, 0.42)' : 'rgba(148, 163, 184, 0.14)';
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + plotW, y);
+    ctx.stroke();
+    ctx.fillText(`${db > 0 ? '+' : ''}${db}`, padL - 5, y + 3);
+  }
+
+  // Compute frequency response curve
+  const samples = 220;
+  const freqs = new Float32Array(samples);
+  for (let i = 0; i < samples; i++) {
+    freqs[i] = Math.pow(10, minLog + (i / (samples - 1)) * (maxLog - minLog));
+  }
+  const eq = normalizeSongEq(eqObj);
+  const magDb = computeEqCurveDb(eq, freqs);
+
+  // Fill area under curve relative to 0 dB
+  const zeroY = dbToY(0);
+  ctx.beginPath();
+  ctx.moveTo(freqToX(freqs[0]), zeroY);
+  for (let i = 0; i < samples; i++) {
+    ctx.lineTo(freqToX(freqs[i]), dbToY(Math.max(-15, Math.min(15, magDb[i]))));
+  }
+  ctx.lineTo(freqToX(freqs[samples - 1]), zeroY);
+  ctx.closePath();
+  ctx.fillStyle = eq.enabled ? 'rgba(99, 102, 241, 0.22)' : 'rgba(148, 163, 184, 0.1)';
+  ctx.fill();
+
+  // Stroke main response line
+  ctx.beginPath();
+  for (let i = 0; i < samples; i++) {
+    const x = freqToX(freqs[i]);
+    const y = dbToY(Math.max(-15, Math.min(15, magDb[i])));
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = eq.enabled ? '#818cf8' : '#64748b';
+  ctx.lineWidth = 2.4;
+  ctx.stroke();
+
+  // Plot 4 band anchor points
+  eq.bands.forEach((b, idx) => {
+    const bx = freqToX(b.freq);
+    const by = dbToY(b.type === 'highpass' || b.type === 'lowpass' ? 0 : b.gain);
+    ctx.beginPath();
+    ctx.arc(bx, by, 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = eq.enabled ? BAND_COLORS[idx] : '#475569';
+    ctx.fill();
+    ctx.strokeStyle = '#0b1120';
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  });
+
+  ctx.restore();
+}
+
+function openEqModal(songId) {
+  const song = store.getSongById(songId);
+  if (!song) return;
+  openEqSongId = songId;
+  const t = createTranslator(store.ui.lang);
+  const eq = normalizeSongEq(song.audioEq);
+  const vol = song.audioVolume ?? 1.0;
+  const audioStatus = player.getSongAudioStatus(song);
+  const isThisPlaying =
+    player.state.activeSongId === song.id &&
+    (player.state.status === 'playing' || player.state.status === 'fading');
+
+  const bandLabels = [t('eqBandLow'), t('eqBandLoMid'), t('eqBandHiMid'), t('eqBandHigh')];
+
+  const renderBandTypeSelect = (idx, type) => {
+    if (idx === 0) {
+      return `
+        <select class="eq-type-select" data-eq-band="${idx}" data-eq-prop="type">
+          <option value="lowshelf" ${type === 'lowshelf' ? 'selected' : ''}>Low Shelf</option>
+          <option value="highpass" ${type === 'highpass' ? 'selected' : ''}>High-Pass (HPF)</option>
+          <option value="peaking" ${type === 'peaking' ? 'selected' : ''}>Peaking</option>
+        </select>
+      `;
+    }
+    if (idx === 3) {
+      return `
+        <select class="eq-type-select" data-eq-band="${idx}" data-eq-prop="type">
+          <option value="highshelf" ${type === 'highshelf' ? 'selected' : ''}>High Shelf</option>
+          <option value="lowpass" ${type === 'lowpass' ? 'selected' : ''}>Low-Pass (LPF)</option>
+          <option value="peaking" ${type === 'peaking' ? 'selected' : ''}>Peaking</option>
+        </select>
+      `;
+    }
+    return `<span class="eq-type-fixed">Peaking</span>`;
+  };
 
   elModalRoot.innerHTML = `
     <div class="modal-backdrop">
-      <div class="modal-card" style="max-width:620px;">
+      <div class="modal-card eq-modal-card">
         <div class="modal-header">
-          <h3 class="modal-title">🎧 ${esc(t('audioManagerTitle'))}</h3>
+          <div>
+            <h3 class="modal-title">${icon('sliders', 17)} ${esc(t('eqTitle'))}</h3>
+            <div class="eq-song-subtitle">${esc(song.title)}${audioStatus.playable ? ` • ${esc(audioStatus.fileName.split('/').pop())}` : ''}</div>
+          </div>
+          <div class="eq-header-actions">
+            ${
+              audioStatus.playable
+                ? `<button type="button" class="btn btn-sm ${isThisPlaying ? 'btn-danger' : 'btn-primary'}" id="eq-audition-btn">
+                    ${isThisPlaying ? `${icon('pause', 13)} ${esc(t('eqAuditionPause'))}` : `${icon('play', 13)} ${esc(t('eqAuditionPlay'))}`}
+                  </button>`
+                : ''
+            }
+            <button type="button" class="btn btn-sm btn-ghost" data-modal-close-btn>✕</button>
+          </div>
+        </div>
+
+        ${!audioStatus.playable ? `<div class="sidebar-tip">${esc(t('eqNoAudioHint'))}</div>` : ''}
+
+        <!-- Track Volume / Trim Strip -->
+        <div class="eq-trim-bar">
+          <div class="eq-trim-label">
+            <span>${icon('volume', 14)} ${esc(t('eqTrackVolLabel'))}</span>
+            <strong id="eq-vol-readout">${Math.round(vol * 100)}% (${esc(gainToDbString(vol))})</strong>
+          </div>
+          <div class="eq-trim-slider-row">
+            <input type="range" class="eq-range" id="eq-track-vol" min="0" max="1.5" step="0.01" value="${vol.toFixed(2)}" />
+            <button type="button" class="btn btn-sm" id="eq-vol-reset">100%</button>
+          </div>
+        </div>
+
+        <!-- EQ Master Controls & Presets -->
+        <div class="eq-top-controls">
+          <label class="eq-bypass-toggle">
+            <input type="checkbox" id="eq-enabled-cb" ${eq.enabled ? 'checked' : ''} />
+            <span>${esc(t('eqEnableLabel'))}</span>
+          </label>
+          <div class="eq-presets-row">
+            <span class="eq-preset-caption">${esc(t('eqPresetLabel'))}</span>
+            ${Object.entries(EQ_PRESETS)
+              .map(
+                ([key, p]) =>
+                  `<button type="button" class="eq-preset-pill" data-eq-preset="${key}">${esc(store.ui.lang === 'th' ? p.labelTh : p.labelEn)}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <!-- Live Frequency Response Graph -->
+        <div class="eq-canvas-wrap">
+          <canvas id="eq-curve-canvas" class="eq-curve-canvas"></canvas>
+        </div>
+
+        <!-- 4 Parametric Band Strips -->
+        <div class="eq-bands-grid">
+          ${eq.bands
+            .map((b, idx) => {
+              const noGain = b.type === 'highpass' || b.type === 'lowpass';
+              return `
+                <div class="eq-band-card" style="--band-color:${BAND_COLORS[idx]}">
+                  <div class="eq-band-head">
+                    <span class="eq-band-name">${esc(bandLabels[idx])}</span>
+                    ${renderBandTypeSelect(idx, b.type)}
+                  </div>
+
+                  <div class="eq-param">
+                    <div class="eq-param-head">
+                      <span>Freq</span>
+                      <strong id="eq-freq-val-${idx}">${esc(formatFreq(b.freq))}</strong>
+                    </div>
+                    <input type="range" class="eq-range" min="0" max="1000" step="1"
+                           value="${Math.round(freqToLogSlider(b.freq))}"
+                           data-eq-band="${idx}" data-eq-prop="freq" />
+                  </div>
+
+                  <div class="eq-param">
+                    <div class="eq-param-head">
+                      <span>Gain</span>
+                      <strong id="eq-gain-val-${idx}">${noGain ? '—' : `${b.gain > 0 ? '+' : ''}${b.gain.toFixed(1)} dB`}</strong>
+                    </div>
+                    <input type="range" class="eq-range" min="-12" max="12" step="0.5"
+                           value="${b.gain}" ${noGain ? 'disabled' : ''}
+                           id="eq-gain-slider-${idx}"
+                           data-eq-band="${idx}" data-eq-prop="gain" />
+                  </div>
+
+                  <div class="eq-param">
+                    <div class="eq-param-head">
+                      <span>Q</span>
+                      <strong id="eq-q-val-${idx}">${b.q.toFixed(2)}</strong>
+                    </div>
+                    <input type="range" class="eq-range" min="0.3" max="10" step="0.1"
+                           value="${b.q}"
+                           data-eq-band="${idx}" data-eq-prop="q" />
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+
+        <div class="modal-footer eq-modal-footer">
+          <span class="eq-limiter-note">${icon('lock', 12)} ${esc(t('eqLimiterNote'))}</span>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn" id="eq-reset-flat">${esc(t('eqResetBtn'))}</button>
+            <button type="button" class="btn btn-primary" data-modal-close-btn>${esc(t('close'))}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const canvas = document.getElementById('eq-curve-canvas');
+  let localEq = normalizeSongEq(eq);
+  drawEqCanvas(canvas, localEq);
+
+  const syncAllBandInputs = () => {
+    document.getElementById('eq-enabled-cb').checked = localEq.enabled;
+    localEq.bands.forEach((b, idx) => {
+      const noGain = b.type === 'highpass' || b.type === 'lowpass';
+      const typeSel = elModalRoot.querySelector(`select[data-eq-band="${idx}"][data-eq-prop="type"]`);
+      if (typeSel) typeSel.value = b.type;
+      const freqSlider = elModalRoot.querySelector(`input[data-eq-band="${idx}"][data-eq-prop="freq"]`);
+      if (freqSlider) freqSlider.value = Math.round(freqToLogSlider(b.freq));
+      const gainSlider = document.getElementById(`eq-gain-slider-${idx}`);
+      if (gainSlider) {
+        gainSlider.value = b.gain;
+        gainSlider.disabled = noGain;
+      }
+      const qSlider = elModalRoot.querySelector(`input[data-eq-band="${idx}"][data-eq-prop="q"]`);
+      if (qSlider) qSlider.value = b.q;
+
+      document.getElementById(`eq-freq-val-${idx}`).textContent = formatFreq(b.freq);
+      document.getElementById(`eq-gain-val-${idx}`).textContent = noGain
+        ? '—'
+        : `${b.gain > 0 ? '+' : ''}${b.gain.toFixed(1)} dB`;
+      document.getElementById(`eq-q-val-${idx}`).textContent = b.q.toFixed(2);
+    });
+    drawEqCanvas(canvas, localEq);
+  };
+
+  const commitEq = () => {
+    player.setSongEq(song.id, localEq);
+    drawEqCanvas(canvas, localEq);
+  };
+
+  // Track volume slider
+  const volSlider = document.getElementById('eq-track-vol');
+  const volReadout = document.getElementById('eq-vol-readout');
+  volSlider.addEventListener('input', () => {
+    const v = Number(volSlider.value);
+    volReadout.textContent = `${Math.round(v * 100)}% (${gainToDbString(v)})`;
+    player.setSongVolume(v, song.id);
+  });
+  document.getElementById('eq-vol-reset').addEventListener('click', () => {
+    volSlider.value = '1.00';
+    volReadout.textContent = `100% (0.0 dB)`;
+    player.setSongVolume(1.0, song.id);
+  });
+
+  // EQ Enable toggle
+  document.getElementById('eq-enabled-cb').addEventListener('change', (e) => {
+    localEq.enabled = e.target.checked;
+    commitEq();
+  });
+
+  // Band sliders & type selectors
+  elModalRoot.querySelectorAll('[data-eq-band]').forEach((ctrl) => {
+    const idx = Number(ctrl.dataset.eqBand);
+    const prop = ctrl.dataset.eqProp;
+    const handler = () => {
+      if (!localEq.enabled && prop !== 'type') {
+        localEq.enabled = true;
+        document.getElementById('eq-enabled-cb').checked = true;
+      }
+      if (prop === 'freq') {
+        const f = logSliderToFreq(ctrl.value);
+        localEq.bands[idx].freq = f;
+        document.getElementById(`eq-freq-val-${idx}`).textContent = formatFreq(f);
+      } else if (prop === 'gain') {
+        const g = Number(ctrl.value);
+        localEq.bands[idx].gain = g;
+        document.getElementById(`eq-gain-val-${idx}`).textContent = `${g > 0 ? '+' : ''}${g.toFixed(1)} dB`;
+      } else if (prop === 'q') {
+        const q = Number(ctrl.value);
+        localEq.bands[idx].q = q;
+        document.getElementById(`eq-q-val-${idx}`).textContent = q.toFixed(2);
+      } else if (prop === 'type') {
+        localEq.bands[idx].type = ctrl.value;
+        const noGain = ctrl.value === 'highpass' || ctrl.value === 'lowpass';
+        const gSlider = document.getElementById(`eq-gain-slider-${idx}`);
+        if (gSlider) gSlider.disabled = noGain;
+        document.getElementById(`eq-gain-val-${idx}`).textContent = noGain
+          ? '—'
+          : `${localEq.bands[idx].gain > 0 ? '+' : ''}${localEq.bands[idx].gain.toFixed(1)} dB`;
+        if (noGain) {
+          localEq.enabled = true;
+          document.getElementById('eq-enabled-cb').checked = true;
+        }
+      }
+      commitEq();
+    };
+    ctrl.addEventListener(prop === 'type' ? 'change' : 'input', handler);
+  });
+
+  // Presets
+  elModalRoot.querySelectorAll('[data-eq-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const presetKey = btn.dataset.eqPreset;
+      const preset = EQ_PRESETS[presetKey];
+      if (!preset) return;
+      localEq = {
+        enabled: presetKey !== 'flat',
+        bands: preset.bands.map((b) => ({ ...b })),
+      };
+      syncAllBandInputs();
+      player.setSongEq(song.id, localEq);
+    });
+  });
+
+  document.getElementById('eq-reset-flat').addEventListener('click', () => {
+    localEq = {
+      enabled: false,
+      bands: EQ_BAND_DEFAULTS.map((b) => ({ type: b.type, freq: b.freq, gain: 0, q: b.q })),
+    };
+    syncAllBandInputs();
+    player.setSongEq(song.id, localEq);
+  });
+
+  const auditionBtn = document.getElementById('eq-audition-btn');
+  if (auditionBtn) {
+    auditionBtn.addEventListener('click', async () => {
+      await player.auditionSongById(song.id);
+      const nowPlaying =
+        player.state.activeSongId === song.id &&
+        (player.state.status === 'playing' || player.state.status === 'fading');
+      auditionBtn.className = `btn btn-sm ${nowPlaying ? 'btn-danger' : 'btn-primary'}`;
+      auditionBtn.innerHTML = nowPlaying
+        ? `${icon('pause', 13)} ${esc(t('eqAuditionPause'))}`
+        : `${icon('play', 13)} ${esc(t('eqAuditionPlay'))}`;
+    });
+  }
+}
+
+// ============================================================
+// AUDIO MANAGER MODAL (Preflight Check + Batch Duration Scan + Output Device)
+// ============================================================
+
+async function openAudioManagerModal() {
+  const t = createTranslator(store.ui.lang);
+  const supported = isFolderPickerSupported();
+  const files = player.getFolderFileNames();
+  const preflight = player.getPreflightStats();
+  const outputSupported = isOutputDeviceSelectionSupported();
+  const outputDevices = outputSupported ? await player.listOutputDevices() : [];
+
+  elModalRoot.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal-card" style="max-width:650px;">
+        <div class="modal-header">
+          <h3 class="modal-title">${icon('headphones', 17)} ${esc(t('audioManagerTitle'))}</h3>
           <button type="button" class="btn btn-sm btn-ghost" data-modal-close-btn>✕</button>
         </div>
         <p class="modal-desc">${esc(t('audioManagerDesc'))}</p>
 
+        <!-- Show Audio Preflight Summary -->
+        <div class="preflight-box">
+          <div class="preflight-title">${esc(t('preflightTitle'))}</div>
+          <div class="preflight-pills">
+            <span class="pf-pill ok">${esc(t('preflightReady', { ready: preflight.playable, total: preflight.totalSongs }))}</span>
+            ${preflight.missing.length > 0 ? `<span class="pf-pill warn">${esc(t('preflightMissing', { n: preflight.missing.length }))}</span>` : ''}
+            ${preflight.bktWithoutAudio.length > 0 ? `<span class="pf-pill info">${esc(t('preflightBktUnattached', { n: preflight.bktWithoutAudio.length }))}</span>` : ''}
+          </div>
+          ${
+            preflight.missing.length > 0 || preflight.bktWithoutAudio.length > 0
+              ? `<div class="preflight-issues">
+                  ${[...preflight.missing, ...preflight.bktWithoutAudio]
+                    .slice(0, 6)
+                    .map(
+                      (m) => `<button type="button" class="pf-issue-btn" data-pf-jump="${esc(m.itemId)}">
+                        <span>#${m.songNo} ${esc(m.title)}</span>
+                        <span>${icon('target', 12)}</span>
+                      </button>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+
         ${
           !supported
-            ? `<div class="sidebar-tip">⚠️ ${esc(t('folderUnsupportedNotice'))}</div>`
+            ? `<div class="sidebar-tip">${esc(t('folderUnsupportedNotice'))}</div>`
             : `<div class="project-quick-actions">
-                <button type="button" class="btn btn-primary" id="am-link-folder">${esc(t('linkFolderBtn'))}</button>
+                <button type="button" class="btn btn-primary" id="am-link-folder">${icon('folder', 14)} ${esc(t('linkFolderBtn'))}</button>
                 ${
                   player.folderHandle && player.folderPermission !== 'granted'
-                    ? `<button type="button" class="btn" id="am-reconnect-folder">${esc(t('reconnectFolderBtn'))}</button>`
+                    ? `<button type="button" class="btn" id="am-reconnect-folder">${icon('lock', 14)} ${esc(t('reconnectFolderBtn'))}</button>`
                     : ''
                 }
                 ${
                   files.length > 0
                     ? `<button type="button" class="btn" id="am-auto-match">${esc(t('autoMatchBtn'))}</button>
+                       <button type="button" class="btn" id="am-scan-dur">${icon('clock', 14)} ${esc(t('scanDurationsBtn'))}</button>
                        <button type="button" class="btn btn-danger" id="am-unlink-folder">${esc(t('unlinkFolderBtn'))}</button>`
                     : ''
                 }
               </div>`
         }
 
+        ${
+          outputSupported && outputDevices.length > 0
+            ? `<div class="form-field">
+                <label>${esc(t('outputDeviceLabel'))}</label>
+                <select class="input" id="am-output-device">
+                  <option value="">${esc(t('outputDeviceDefault'))}</option>
+                  ${outputDevices
+                    .map(
+                      (d, i) =>
+                        `<option value="${esc(d.deviceId)}" ${player.outputDeviceId === d.deviceId ? 'selected' : ''}>${esc(d.label || `Audio Output ${i + 1}`)}</option>`
+                    )
+                    .join('')}
+                </select>
+              </div>`
+            : ''
+        }
+
         <div class="form-field">
           <label>
             ${
               player.folderPermission === 'granted'
-                ? `✅ ${esc(t('audioFolderConnected', { name: player.folderName, n: files.length }))}`
+                ? esc(t('audioFolderConnected', { name: player.folderName, n: files.length }))
                 : player.folderHandle
-                ? `🔒 ${esc(t('audioFolderReconnect', { name: player.folderName }))}`
+                ? esc(t('audioFolderReconnect', { name: player.folderName }))
                 : esc(t('noFolderLinked'))
             }
           </label>
@@ -1185,9 +2157,7 @@ function openAudioManagerModal() {
             files.length > 0
               ? `<div class="folder-file-list">
                   ${files
-                    .map(
-                      (fn) => `<div class="folder-file-item"><span>🎵 ${esc(fn)}</span></div>`
-                    )
+                    .map((fn) => `<div class="folder-file-item"><span>${esc(fn)}</span></div>`)
                     .join('')}
                 </div>`
               : ''
@@ -1200,6 +2170,12 @@ function openAudioManagerModal() {
       </div>
     </div>
   `;
+
+  elModalRoot.querySelectorAll('[data-pf-jump]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      jumpToActiveCue(btn.dataset.pfJump);
+    });
+  });
 
   const btnLink = document.getElementById('am-link-folder');
   if (btnLink) {
@@ -1232,6 +2208,21 @@ function openAudioManagerModal() {
     btnAutoMatch.addEventListener('click', () => {
       const matched = player.autoMatchFolderFiles();
       showToast(t('toastAutoMatched', { n: matched }));
+      openAudioManagerModal();
+    });
+  }
+
+  const btnScanDur = document.getElementById('am-scan-dur');
+  if (btnScanDur) {
+    btnScanDur.addEventListener('click', async () => {
+      btnScanDur.disabled = true;
+      const origText = btnScanDur.innerHTML;
+      const count = await player.scanMissingDurations((cur, total) => {
+        btnScanDur.textContent = `${cur}/${total}...`;
+      });
+      btnScanDur.disabled = false;
+      btnScanDur.innerHTML = origText;
+      showToast(count > 0 ? t('toastScannedDurations', { n: count }) : t('toastNoMissingDurations'));
     });
   }
 
@@ -1242,13 +2233,431 @@ function openAudioManagerModal() {
       openAudioManagerModal();
     });
   }
+
+  const selOut = document.getElementById('am-output-device');
+  if (selOut) {
+    selOut.addEventListener('change', async () => {
+      await player.setOutputDevice(selOut.value);
+    });
+  }
 }
 
 // ============================================================
-// MODALS
+// EXPORT STUDIO & PAGE SETUP MODAL (Portrait / Landscape + Live Preview)
+// ============================================================
+
+let activeExportTab = 'print'; // print | csv | text | json
+let exportTextKind = 'line';   // line | bkt
+let exportTextOpts = {
+  includeNotes: true,
+  includeSpecs: true,
+  includeLinks: true,
+  includeTime: true,
+};
+
+function preparePrintSheet() {
+  const t = createTranslator(store.ui.lang);
+  applyDynamicPrintPageStyle(store.printPrefs);
+  elPrintRoot.innerHTML = buildPrintSheetHtml(store, t, store.printPrefs);
+}
+
+function openExportModal() {
+  const t = createTranslator(store.ui.lang);
+  const prefs = store.printPrefs;
+
+  const colList = [
+    { key: 'no', label: t('colNo') },
+    { key: 'title', label: t('colItem') },
+    { key: 'artists', label: t('colArtists') },
+    { key: 'band', label: t('colBand') },
+    { key: 'tech', label: t('colTech') },
+    { key: 'bkt', label: t('colBkt') },
+    { key: 'time', label: t('colTime') },
+    { key: 'notes', label: t('colNotes') },
+  ];
+
+  const isPortrait = prefs.orientation === 'portrait';
+
+  elModalRoot.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal-card export-studio-card">
+        <div class="modal-header">
+          <h3 class="modal-title">${icon('download', 17)} ${esc(t('exportTitle'))}</h3>
+          <button type="button" class="btn btn-sm btn-ghost" data-modal-close-btn>✕</button>
+        </div>
+
+        <div class="export-tabs">
+          <button type="button" class="export-tab ${activeExportTab === 'print' ? 'active' : ''}" data-exp-tab="print">${icon('printer', 14)} ${esc(t('exportTabPrint'))}</button>
+          <button type="button" class="export-tab ${activeExportTab === 'csv' ? 'active' : ''}" data-exp-tab="csv">${esc(t('exportTabCsv'))}</button>
+          <button type="button" class="export-tab ${activeExportTab === 'text' ? 'active' : ''}" data-exp-tab="text">${esc(t('exportTabText'))}</button>
+          <button type="button" class="export-tab ${activeExportTab === 'json' ? 'active' : ''}" data-exp-tab="json">${icon('save', 14)} ${esc(t('exportTabJson'))}</button>
+        </div>
+
+        ${
+          activeExportTab === 'print'
+            ? `<div class="export-studio-body">
+                <div class="page-setup-panel">
+                  <div class="setup-group">
+                    <label class="setup-label">${esc(t('orientationLabel'))}</label>
+                    <div class="orient-grid">
+                      <button type="button" class="orient-card ${isPortrait ? 'active' : ''}" data-ps-orient="portrait">
+                        <span class="page-icon portrait"></span>
+                        <span>${esc(t('orientPortrait'))}</span>
+                      </button>
+                      <button type="button" class="orient-card ${!isPortrait ? 'active' : ''}" data-ps-orient="landscape">
+                        <span class="page-icon landscape"></span>
+                        <span>${esc(t('orientLandscape'))}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="setup-row-3">
+                    <div class="form-field">
+                      <label>${esc(t('paperSizeLabel'))}</label>
+                      <select class="input" id="ps-paper">
+                        <option value="A4" ${prefs.paperSize === 'A4' ? 'selected' : ''}>A4</option>
+                        <option value="Letter" ${prefs.paperSize === 'Letter' ? 'selected' : ''}>Letter</option>
+                        <option value="A3" ${prefs.paperSize === 'A3' ? 'selected' : ''}>A3</option>
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label>${esc(t('marginLabel'))}</label>
+                      <select class="input" id="ps-margin">
+                        <option value="8" ${prefs.marginMm === 8 ? 'selected' : ''}>${esc(t('marginNarrow'))}</option>
+                        <option value="10" ${prefs.marginMm === 10 ? 'selected' : ''}>${esc(t('marginNormal'))}</option>
+                        <option value="16" ${prefs.marginMm === 16 ? 'selected' : ''}>${esc(t('marginWide'))}</option>
+                      </select>
+                    </div>
+                    <div class="form-field">
+                      <label>${esc(t('densityLabel'))}</label>
+                      <select class="input" id="ps-density">
+                        <option value="compact" ${prefs.density === 'compact' ? 'selected' : ''}>${esc(t('densityCompact'))}</option>
+                        <option value="normal" ${prefs.density === 'normal' ? 'selected' : ''}>${esc(t('densityNormal'))}</option>
+                        <option value="stage" ${prefs.density === 'stage' ? 'selected' : ''}>${esc(t('densityStage'))}</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="setup-row-2">
+                    <div class="form-field">
+                      <label>${esc(t('exportScopeLabel'))}</label>
+                      <select class="input" id="ps-preset">
+                        <option value="current" ${prefs.preset === 'current' ? 'selected' : ''}>${esc(t('scopeCurrent'))}</option>
+                        <option value="all" ${prefs.preset === 'all' ? 'selected' : ''}>${esc(t('viewAll'))}</option>
+                        <option value="mc" ${prefs.preset === 'mc' ? 'selected' : ''}>${esc(t('viewMC'))}</option>
+                        <option value="tech" ${prefs.preset === 'tech' ? 'selected' : ''}>${esc(t('viewTech'))}</option>
+                        <option value="artist" ${prefs.preset === 'artist' ? 'selected' : ''}>${esc(t('viewArtist'))}</option>
+                      </select>
+                    </div>
+                    ${
+                      prefs.preset === 'artist'
+                        ? `<div class="form-field">
+                            <label>${esc(t('colArtists'))}</label>
+                            <select class="input" id="ps-artist">
+                              <option value="all" ${prefs.artistId === 'all' ? 'selected' : ''}>${esc(t('allArtistsFilter'))}</option>
+                              ${store.project.assets.artists
+                                .map(
+                                  (a) =>
+                                    `<option value="${esc(a.id)}" ${prefs.artistId === a.id ? 'selected' : ''}>${esc(a.name)}</option>`
+                                )
+                                .join('')}
+                            </select>
+                          </div>`
+                        : '<div></div>'
+                    }
+                  </div>
+
+                  <div class="setup-group">
+                    <div class="setup-label-row">
+                      <label class="setup-label">${esc(t('columnsLabel'))}</label>
+                      <div style="display:flex;gap:4px;">
+                        <button type="button" class="btn btn-sm btn-ghost" id="ps-cols-portrait">${esc(t('presetColsPortrait'))}</button>
+                        <button type="button" class="btn btn-sm btn-ghost" id="ps-cols-landscape">${esc(t('presetColsLandscape'))}</button>
+                      </div>
+                    </div>
+                    <div class="col-toggles-grid">
+                      ${colList
+                        .map(
+                          (c) => `<label class="col-toggle-pill ${prefs.columns[c.key] ? 'active' : ''}">
+                            <input type="checkbox" data-ps-col="${c.key}" ${prefs.columns[c.key] ? 'checked' : ''} />
+                            <span>${esc(c.label)}</span>
+                          </label>`
+                        )
+                        .join('')}
+                    </div>
+                  </div>
+
+                  <div class="setup-checks">
+                    <label class="checkbox-row"><input type="checkbox" id="ps-clock" ${prefs.showClock ? 'checked' : ''} /><span>${esc(t('optShowClock'))}</span></label>
+                    <label class="checkbox-row"><input type="checkbox" id="ps-summary" ${prefs.showSummary ? 'checked' : ''} /><span>${esc(t('optShowSummary'))}</span></label>
+                    <label class="checkbox-row"><input type="checkbox" id="ps-break" ${prefs.pageBreakPerSection ? 'checked' : ''} /><span>${esc(t('optPageBreak'))}</span></label>
+                    <label class="checkbox-row"><input type="checkbox" id="ps-ink" ${prefs.inkSaver ? 'checked' : ''} /><span>${esc(t('optInkSaver'))}</span></label>
+                  </div>
+                </div>
+
+                <div class="paper-preview-pane">
+                  <div class="paper-preview-header">
+                    <span>${esc(t('livePreviewLabel'))}</span>
+                    <span class="mini-badge">${esc(prefs.paperSize)} • ${esc(isPortrait ? t('orientPortrait') : t('orientLandscape'))}</span>
+                  </div>
+                  <div class="paper-preview-stage">
+                    <div class="paper-sheet-frame ${isPortrait ? 'portrait' : 'landscape'}" id="live-paper-preview">
+                      ${buildPrintSheetHtml(store, t, prefs)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="modal-footer">
+                <button type="button" class="btn" data-modal-close-btn>${esc(t('close'))}</button>
+                <button type="button" class="btn btn-primary" id="exp-print-now">${icon('printer', 15)} ${esc(t('exportPrintAction'))}</button>
+              </div>`
+            : activeExportTab === 'csv'
+            ? `<div class="export-simple-pane">
+                <p class="modal-desc">${esc(t('exportCsvDesc'))}</p>
+                <div class="setup-group">
+                  <label class="setup-label">${esc(t('exportScopeLabel'))}</label>
+                  <select class="input" id="ps-preset" style="max-width:280px;">
+                    <option value="current" ${prefs.preset === 'current' ? 'selected' : ''}>${esc(t('scopeCurrent'))}</option>
+                    <option value="all" ${prefs.preset === 'all' ? 'selected' : ''}>${esc(t('viewAll'))}</option>
+                    <option value="mc" ${prefs.preset === 'mc' ? 'selected' : ''}>${esc(t('viewMC'))}</option>
+                    <option value="tech" ${prefs.preset === 'tech' ? 'selected' : ''}>${esc(t('viewTech'))}</option>
+                    <option value="artist" ${prefs.preset === 'artist' ? 'selected' : ''}>${esc(t('viewArtist'))}</option>
+                  </select>
+                </div>
+                <div class="setup-group">
+                  <label class="setup-label">${esc(t('columnsLabel'))}</label>
+                  <div class="col-toggles-grid">
+                    ${colList
+                      .map(
+                        (c) => `<label class="col-toggle-pill ${prefs.columns[c.key] ? 'active' : ''}">
+                          <input type="checkbox" data-ps-col="${c.key}" ${prefs.columns[c.key] ? 'checked' : ''} />
+                          <span>${esc(c.label)}</span>
+                        </label>`
+                      )
+                      .join('')}
+                  </div>
+                </div>
+                <div class="modal-footer">
+                  <button type="button" class="btn" data-modal-close-btn>${esc(t('close'))}</button>
+                  <button type="button" class="btn btn-primary" id="exp-csv-now">${icon('download', 14)} ${esc(t('exportCsvAction'))}</button>
+                </div>
+              </div>`
+            : activeExportTab === 'text'
+            ? `<div class="export-simple-pane">
+                <div class="text-kind-bar">
+                  <div class="theme-segmented" style="max-width:360px;">
+                    <button type="button" class="theme-opt ${exportTextKind === 'line' ? 'active' : ''}" data-text-kind="line">${esc(t('exportLineTitle'))}</button>
+                    <button type="button" class="theme-opt ${exportTextKind === 'bkt' ? 'active' : ''}" data-text-kind="bkt">${esc(t('exportBktTitle'))}</button>
+                  </div>
+                  ${
+                    exportTextKind === 'line'
+                      ? `<div class="text-opt-checks">
+                          <label class="checkbox-row"><input type="checkbox" data-txt-opt="includeTime" ${exportTextOpts.includeTime ? 'checked' : ''} /><span>${esc(t('textOptTime'))}</span></label>
+                          <label class="checkbox-row"><input type="checkbox" data-txt-opt="includeSpecs" ${exportTextOpts.includeSpecs ? 'checked' : ''} /><span>${esc(t('textOptSpecs'))}</span></label>
+                          <label class="checkbox-row"><input type="checkbox" data-txt-opt="includeLinks" ${exportTextOpts.includeLinks ? 'checked' : ''} /><span>${esc(t('textOptLinks'))}</span></label>
+                          <label class="checkbox-row"><input type="checkbox" data-txt-opt="includeNotes" ${exportTextOpts.includeNotes ? 'checked' : ''} /><span>${esc(t('textOptNotes'))}</span></label>
+                        </div>`
+                      : ''
+                  }
+                </div>
+                <textarea class="textarea-bulk" id="export-preview-ta" style="min-height:260px;font-size:12.5px;font-family:var(--font-mono);" readonly>${esc(
+                  exportTextKind === 'line'
+                    ? generateLineSummary(store, t, { ...exportTextOpts, printPrefs: prefs })
+                    : generateBackingTrackList(store, t)
+                )}</textarea>
+                <div class="modal-footer">
+                  <button type="button" class="btn" data-modal-close-btn>${esc(t('close'))}</button>
+                  <button type="button" class="btn btn-primary" id="exp-copy-text">${esc(
+                    exportTextKind === 'line' ? t('exportLineAction') : t('exportBktAction')
+                  )}</button>
+                </div>
+              </div>`
+            : `<div class="export-simple-pane">
+                <div class="export-option">
+                  <div>
+                    <h4>${esc(t('exportJsonTitle'))}</h4>
+                    <p>${esc(t('exportJsonDesc'))}</p>
+                  </div>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-primary" id="exp-json-now">${icon('save', 14)} ${esc(t('exportJsonAction'))}</button>
+                    <button type="button" class="btn" id="exp-import-json">${icon('folder', 14)} ${esc(t('importBtn'))}</button>
+                  </div>
+                </div>
+                <div class="modal-footer">
+                  <button type="button" class="btn" data-modal-close-btn>${esc(t('close'))}</button>
+                </div>
+              </div>`
+        }
+      </div>
+    </div>
+  `;
+
+  // Tab switching
+  elModalRoot.querySelectorAll('[data-exp-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeExportTab = btn.dataset.expTab;
+      openExportModal();
+    });
+  });
+
+  // Page setup controls
+  const refreshLivePreview = () => {
+    const frame = document.getElementById('live-paper-preview');
+    if (frame) {
+      frame.classList.toggle('portrait', store.printPrefs.orientation === 'portrait');
+      frame.classList.toggle('landscape', store.printPrefs.orientation !== 'portrait');
+      frame.innerHTML = buildPrintSheetHtml(store, t, store.printPrefs);
+    }
+  };
+
+  elModalRoot.querySelectorAll('[data-ps-orient]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextOrient = btn.dataset.psOrient;
+      const wasPortrait = store.printPrefs.orientation === 'portrait';
+      const colsPatch =
+        nextOrient === 'portrait' && !wasPortrait
+          ? { ...PORTRAIT_RECOMMENDED_COLS }
+          : nextOrient === 'landscape' && wasPortrait
+          ? { ...LANDSCAPE_RECOMMENDED_COLS }
+          : store.printPrefs.columns;
+      store.setPrintPrefs({ orientation: nextOrient, columns: colsPatch });
+      openExportModal();
+    });
+  });
+
+  const bindSelect = (id, key, isNum = false, reRenderModal = false) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', () => {
+      store.setPrintPrefs({ [key]: isNum ? Number(el.value) : el.value });
+      if (reRenderModal) openExportModal();
+      else refreshLivePreview();
+    });
+  };
+  bindSelect('ps-paper', 'paperSize', false, true);
+  bindSelect('ps-margin', 'marginMm', true, false);
+  bindSelect('ps-density', 'density', false, false);
+  bindSelect('ps-preset', 'preset', false, true);
+  bindSelect('ps-artist', 'artistId', false, false);
+
+  const bindCheck = (id, key) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', () => {
+      store.setPrintPrefs({ [key]: el.checked });
+      refreshLivePreview();
+    });
+  };
+  bindCheck('ps-clock', 'showClock');
+  bindCheck('ps-summary', 'showSummary');
+  bindCheck('ps-break', 'pageBreakPerSection');
+  bindCheck('ps-ink', 'inkSaver');
+
+  elModalRoot.querySelectorAll('[data-ps-col]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const key = cb.dataset.psCol;
+      const nextCols = { ...store.printPrefs.columns, [key]: cb.checked };
+      // Ensure at least 1 column stays checked
+      if (!Object.values(nextCols).some(Boolean)) {
+        cb.checked = true;
+        return;
+      }
+      cb.closest('.col-toggle-pill')?.classList.toggle('active', cb.checked);
+      store.setPrintPrefs({ columns: nextCols });
+      refreshLivePreview();
+    });
+  });
+
+  const btnColsPortrait = document.getElementById('ps-cols-portrait');
+  if (btnColsPortrait) {
+    btnColsPortrait.addEventListener('click', () => {
+      store.setPrintPrefs({ columns: { ...PORTRAIT_RECOMMENDED_COLS } });
+      openExportModal();
+    });
+  }
+  const btnColsLandscape = document.getElementById('ps-cols-landscape');
+  if (btnColsLandscape) {
+    btnColsLandscape.addEventListener('click', () => {
+      store.setPrintPrefs({ columns: { ...LANDSCAPE_RECOMMENDED_COLS } });
+      openExportModal();
+    });
+  }
+
+  const btnPrint = document.getElementById('exp-print-now');
+  if (btnPrint) {
+    btnPrint.addEventListener('click', () => {
+      preparePrintSheet();
+      closeModal();
+      setTimeout(() => window.print(), 80);
+    });
+  }
+
+  const btnCsv = document.getElementById('exp-csv-now');
+  if (btnCsv) {
+    btnCsv.addEventListener('click', () => {
+      exportProjectCSV(store, t, store.printPrefs);
+    });
+  }
+
+  elModalRoot.querySelectorAll('[data-text-kind]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      exportTextKind = btn.dataset.textKind;
+      openExportModal();
+    });
+  });
+
+  elModalRoot.querySelectorAll('[data-txt-opt]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      exportTextOpts[cb.dataset.txtOpt] = cb.checked;
+      const ta = document.getElementById('export-preview-ta');
+      if (ta) {
+        ta.value = generateLineSummary(store, t, { ...exportTextOpts, printPrefs: store.printPrefs });
+      }
+    });
+  });
+
+  const btnCopyText = document.getElementById('exp-copy-text');
+  if (btnCopyText) {
+    btnCopyText.addEventListener('click', async () => {
+      const ta = document.getElementById('export-preview-ta');
+      const text = ta ? ta.value : '';
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(t('copiedSuccess'));
+      } catch {
+        if (ta) {
+          ta.select();
+          document.execCommand('copy');
+          showToast(t('copiedSuccess'));
+        }
+      }
+    });
+  }
+
+  const btnJson = document.getElementById('exp-json-now');
+  if (btnJson) {
+    btnJson.addEventListener('click', () => {
+      exportProjectJSON(store);
+      showToast(t('toastProjectSaved'));
+    });
+  }
+
+  const btnImportJson = document.getElementById('exp-import-json');
+  if (btnImportJson) {
+    btnImportJson.addEventListener('click', () => {
+      closeModal();
+      elImportInput.value = '';
+      elImportInput.click();
+    });
+  }
+}
+
+// ============================================================
+// OTHER MODALS (Bulk Paste, Settings, Projects)
 // ============================================================
 
 function closeModal() {
+  openEqSongId = null;
   elModalRoot.innerHTML = '';
 }
 
@@ -1280,7 +2689,7 @@ function openBulkPasteModal() {
     <div class="modal-backdrop">
       <div class="modal-card">
         <div class="modal-header">
-          <h3 class="modal-title">📋 ${esc(t('bulkPasteTitle'))}</h3>
+          <h3 class="modal-title">${icon('clipboard', 17)} ${esc(t('bulkPasteTitle'))}</h3>
           <button type="button" class="btn btn-sm btn-ghost" data-modal-close-btn>✕</button>
         </div>
         <p class="modal-desc">${esc(t('bulkPasteDesc'))}</p>
@@ -1344,7 +2753,7 @@ function openSettingsModal() {
     <div class="modal-backdrop">
       <div class="modal-card">
         <div class="modal-header">
-          <h3 class="modal-title">⚙️ ${esc(t('projectSettings'))}</h3>
+          <h3 class="modal-title">${icon('settings', 17)} ${esc(t('projectSettings'))}</h3>
           <button type="button" class="btn btn-sm btn-ghost" data-modal-close-btn>✕</button>
         </div>
         <form id="settings-form" style="display:flex;flex-direction:column;gap:12px;">
@@ -1369,8 +2778,8 @@ function openSettingsModal() {
           <div class="form-field">
             <label>${esc(t('themeLabel'))}</label>
             <div class="theme-segmented">
-              <button type="button" class="theme-opt ${currentTheme === 'light' ? 'active' : ''}" data-set-theme="light">☀️ ${esc(t('themeLight'))}</button>
-              <button type="button" class="theme-opt ${currentTheme === 'dark' ? 'active' : ''}" data-set-theme="dark">🌙 ${esc(t('themeDark'))}</button>
+              <button type="button" class="theme-opt ${currentTheme === 'light' ? 'active' : ''}" data-set-theme="light">${icon('sun', 14)} ${esc(t('themeLight'))}</button>
+              <button type="button" class="theme-opt ${currentTheme === 'dark' ? 'active' : ''}" data-set-theme="dark">${icon('moon', 14)} ${esc(t('themeDark'))}</button>
             </div>
           </div>
           <div class="modal-footer">
@@ -1385,7 +2794,7 @@ function openSettingsModal() {
   elModalRoot.querySelectorAll('[data-set-theme]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const nextTheme = btn.dataset.setTheme;
-      store.setUI({ theme: nextTheme });
+      store.setUI({ theme: nextTheme }, ['topbar']);
       elModalRoot.querySelectorAll('[data-set-theme]').forEach((b) => {
         b.classList.toggle('active', b.dataset.setTheme === nextTheme);
       });
@@ -1407,7 +2816,8 @@ function openSettingsModal() {
   if (titleInput) titleInput.focus();
 }
 
-function openProjectsModal() {
+async function openProjectsModal() {
+  await store.refreshSavedProjects();
   const t = createTranslator(store.ui.lang);
   const saved = store.savedProjects.length ? store.savedProjects : [store.project];
 
@@ -1429,16 +2839,16 @@ function openProjectsModal() {
     <div class="modal-backdrop">
       <div class="modal-card" style="max-width:640px;">
         <div class="modal-header">
-          <h3 class="modal-title">📁 ${esc(t('projectManagerTitle'))}</h3>
+          <h3 class="modal-title">${icon('folder', 17)} ${esc(t('projectManagerTitle'))}</h3>
           <button type="button" class="btn btn-sm btn-ghost" data-modal-close-btn>✕</button>
         </div>
         <p class="modal-desc">${esc(t('projectManagerDesc'))}</p>
 
         <div class="project-quick-actions">
-          <button type="button" class="btn btn-primary" id="pm-new-blank">📄 ${esc(t('newProject'))}</button>
-          <button type="button" class="btn" id="pm-new-sample">✨ ${esc(t('resetSample'))}</button>
-          <button type="button" class="btn" id="pm-save-file">💾 ${esc(t('saveFileBtn'))}</button>
-          <button type="button" class="btn" id="pm-open-file">📂 ${esc(t('importBtn'))}</button>
+          <button type="button" class="btn btn-primary" id="pm-new-blank">${icon('plus', 14)} ${esc(t('newProject'))}</button>
+          <button type="button" class="btn" id="pm-new-sample">${esc(t('resetSample'))}</button>
+          <button type="button" class="btn" id="pm-save-file">${icon('save', 14)} ${esc(t('saveFileBtn'))}</button>
+          <button type="button" class="btn" id="pm-open-file">${icon('folder', 14)} ${esc(t('importBtn'))}</button>
         </div>
 
         <div class="form-field">
@@ -1459,7 +2869,7 @@ function openProjectsModal() {
                         ${isActive ? `<span class="mini-badge">${esc(t('currentActiveBadge'))}</span>` : ''}
                       </div>
                       <div class="project-row-meta">
-                        <span>🎵 ${songCount} ${esc(t('sectionSongsCount'))}</span>
+                        <span>${songCount} ${esc(t('sectionSongsCount'))}</span>
                         ${proj.updatedAt ? `<span>• ${esc(t('lastUpdated'))}: ${esc(formatTime(proj.updatedAt))}</span>` : ''}
                       </div>
                     </div>
@@ -1485,13 +2895,22 @@ function openProjectsModal() {
     </div>
   `;
 
+  const guardSwitch = () => {
+    if (player.isActivelyPlaying()) {
+      return confirm(t('confirmSwitchWhilePlaying'));
+    }
+    return true;
+  };
+
   document.getElementById('pm-new-blank').addEventListener('click', async () => {
+    if (!guardSwitch()) return;
     await store.createBlank();
     closeModal();
     showToast(t('toastNewProject'));
   });
 
   document.getElementById('pm-new-sample').addEventListener('click', async () => {
+    if (!guardSwitch()) return;
     await store.loadSample();
     closeModal();
     showToast(t('toastResetSample'));
@@ -1511,7 +2930,9 @@ function openProjectsModal() {
   const dupBtn = document.getElementById('pm-duplicate');
   if (dupBtn) {
     dupBtn.addEventListener('click', async () => {
+      if (!guardSwitch()) return;
       await store.duplicateCurrentProject();
+      await player.refreshBlobMeta();
       openProjectsModal();
       showToast(t('toastProjectDuplicated'));
     });
@@ -1519,6 +2940,7 @@ function openProjectsModal() {
 
   elModalRoot.querySelectorAll('[data-pm-open]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (!guardSwitch()) return;
       await store.openSavedProject(btn.dataset.pmOpen);
       closeModal();
       showToast(t('toastProjectOpened', { name: store.project.meta.title }));
@@ -1534,120 +2956,30 @@ function openProjectsModal() {
   });
 }
 
-function openExportModal() {
-  const t = createTranslator(store.ui.lang);
-  const linePreview = generateLineSummary(store, t);
-  const bktPreview = generateBackingTrackList(store, t);
-
-  elModalRoot.innerHTML = `
-    <div class="modal-backdrop">
-      <div class="modal-card" style="max-width:680px;">
-        <div class="modal-header">
-          <h3 class="modal-title">⬇ ${esc(t('exportTitle'))}</h3>
-          <button type="button" class="btn btn-sm btn-ghost" data-modal-close-btn>✕</button>
-        </div>
-
-        <div class="export-grid">
-          <div class="export-option">
-            <div>
-              <h4>🖨 ${esc(t('exportPrintTitle'))}</h4>
-              <p>${esc(t('exportPrintDesc'))}</p>
-            </div>
-            <button type="button" class="btn btn-primary" id="exp-print">${esc(t('exportPrintAction'))}</button>
-          </div>
-
-          <div class="export-option">
-            <div>
-              <h4>📊 ${esc(t('exportCsvTitle'))}</h4>
-              <p>${esc(t('exportCsvDesc'))}</p>
-            </div>
-            <button type="button" class="btn" id="exp-csv">${esc(t('exportCsvAction'))}</button>
-          </div>
-
-          <div class="export-option">
-            <div>
-              <h4>🎧 ${esc(t('exportBktTitle'))}</h4>
-              <p>${esc(t('exportBktDesc'))}</p>
-            </div>
-            <button type="button" class="btn" id="exp-bkt">${esc(t('exportBktAction'))}</button>
-          </div>
-
-          <div class="export-option">
-            <div>
-              <h4>💬 ${esc(t('exportLineTitle'))}</h4>
-              <p>${esc(t('exportLineDesc'))}</p>
-            </div>
-            <button type="button" class="btn" id="exp-line">${esc(t('exportLineAction'))}</button>
-          </div>
-
-          <div class="export-option" style="grid-column: 1 / -1;">
-            <div>
-              <h4>💾 ${esc(t('exportJsonTitle'))}</h4>
-              <p>${esc(t('exportJsonDesc'))}</p>
-            </div>
-            <button type="button" class="btn" id="exp-json" style="align-self:flex-start;">${esc(t('exportJsonAction'))}</button>
-          </div>
-        </div>
-
-        <div class="form-field">
-          <label>Preview</label>
-          <textarea class="textarea-bulk" id="export-preview-ta" style="min-height:130px;font-size:12px;" readonly>${esc(linePreview)}</textarea>
-        </div>
-
-        <div class="modal-footer">
-          <button type="button" class="btn" data-modal-close-btn>${esc(t('close'))}</button>
-        </div>
-      </div>
-    </div>
-  `;
-
-  const previewTa = document.getElementById('export-preview-ta');
-
-  const copyText = async (text) => {
-    previewTa.value = text;
-    try {
-      await navigator.clipboard.writeText(text);
-      showToast(t('copiedSuccess'));
-    } catch {
-      previewTa.select();
-      document.execCommand('copy');
-      showToast(t('copiedSuccess'));
-    }
-  };
-
-  document.getElementById('exp-print').addEventListener('click', () => {
-    closeModal();
-    setTimeout(() => window.print(), 100);
-  });
-
-  document.getElementById('exp-csv').addEventListener('click', () => {
-    exportProjectCSV(store, t);
-  });
-
-  document.getElementById('exp-bkt').addEventListener('click', () => {
-    copyText(bktPreview);
-  });
-
-  document.getElementById('exp-line').addEventListener('click', () => {
-    copyText(linePreview);
-  });
-
-  document.getElementById('exp-json').addEventListener('click', () => {
-    exportProjectJSON(store);
-  });
-}
-
 // ============================================================
-// EVENT DELEGATION (Clicks, Inputs, Forms)
+// EVENT DELEGATION (Clicks, Inputs, Forms, Keyboard)
 // ============================================================
 
 let modalBackdropMouseDown = false;
 
 document.addEventListener('mousedown', (e) => {
   modalBackdropMouseDown = e.target.classList.contains('modal-backdrop');
+  if (e.target.id === 'player-seek-slider') isUserSeeking = true;
 });
 
-document.addEventListener('click', (e) => {
+document.addEventListener('mouseup', () => {
+  isUserSeeking = false;
+});
+document.addEventListener('touchend', () => {
+  isUserSeeking = false;
+});
+
+document.addEventListener('click', async (e) => {
+  // Close topbar dropdown if clicking outside it
+  if (store.ui.openTopMenu && !e.target.closest('.dropdown-anchor')) {
+    store.setUI({ openTopMenu: null }, ['topbar']);
+  }
+
   if (e.target.closest('[data-modal-close-btn]')) {
     modalBackdropMouseDown = false;
     closeModal();
@@ -1666,20 +2998,67 @@ document.addEventListener('click', (e) => {
   const t = createTranslator(store.ui.lang);
 
   switch (action) {
-    case 'set-mode':
+    case 'toggle-top-menu': {
+      const next = store.ui.openTopMenu === btn.dataset.menu ? null : btn.dataset.menu;
+      store.setUI({ openTopMenu: next }, ['topbar']);
+      break;
+    }
+    case 'quick-switch-project': {
+      const pid = btn.dataset.projectId;
+      store.setUI({ openTopMenu: null }, ['topbar']);
+      if (pid && pid !== store.project.id) {
+        if (player.isActivelyPlaying() && !confirm(t('confirmSwitchWhilePlaying'))) break;
+        await store.openSavedProject(pid);
+        showToast(t('toastProjectOpened', { name: store.project.meta.title }));
+      }
+      break;
+    }
+    case 'quick-save-json':
+      store.setUI({ openTopMenu: null }, ['topbar']);
+      exportProjectJSON(store);
+      showToast(t('toastProjectSaved'));
+      break;
+    case 'set-theme':
+      store.setUI({ theme: btn.dataset.theme === 'dark' ? 'dark' : 'light' }, ['topbar']);
+      break;
+    case 'set-lang':
+      store.setUI({ lang: btn.dataset.lang === 'en' ? 'en' : 'th', openTopMenu: null }, 'all');
+      break;
+    case 'set-mode': {
+      const nextMode = btn.dataset.mode === 'show' ? 'show' : 'edit';
       store.setUI({
-        mode: btn.dataset.mode === 'show' ? 'show' : 'edit',
+        mode: nextMode,
         openAssignItemId: null,
         openLinkItemId: null,
         openAudioItemId: null,
+        openTopMenu: null,
+        playerCollapsed: null,
       });
+      player.setWakeLock(nextMode === 'show' || player.isActivelyPlaying());
+      break;
+    }
+    case 'toggle-player-collapse': {
+      const currentlyMini =
+        store.ui.playerCollapsed === null ? store.ui.mode !== 'show' : Boolean(store.ui.playerCollapsed);
+      store.setUI({ playerCollapsed: !currentlyMini }, ['player']);
+      break;
+    }
+    case 'jump-to-active-cue':
+      jumpToActiveCue(player.state.activeItemId);
+      break;
+    case 'open-eq':
+      openEqModal(btn.dataset.songId);
       break;
     case 'open-audio-manager':
+      store.setUI({ openTopMenu: null }, ['topbar']);
       openAudioManagerModal();
       break;
     case 'play-cue-item': {
       const itemId = btn.dataset.itemId;
-      if (player.state.activeItemId === itemId && (player.state.status === 'playing' || player.state.status === 'live_cue' || player.state.status === 'paused')) {
+      if (
+        player.state.activeItemId === itemId &&
+        (player.state.status === 'playing' || player.state.status === 'live_cue' || player.state.status === 'paused')
+      ) {
         player.togglePlayPause();
       } else {
         player.triggerCue(itemId);
@@ -1689,8 +3068,15 @@ document.addEventListener('click', (e) => {
     case 'set-standby-item':
       player.setStandby(btn.dataset.itemId);
       break;
-    case 'player-go':
-      player.goStandby();
+    case 'player-go': {
+      const res = await player.goStandby();
+      if (!res.ok && res.reason === 'playing_locked') {
+        showToast(t('safeGoBlockedToast'));
+      }
+      break;
+    }
+    case 'player-fade-go':
+      await player.fadeAndGo(player.state.fadeDurationSec);
       break;
     case 'player-toggle':
       player.togglePlayPause();
@@ -1699,15 +3085,18 @@ document.addEventListener('click', (e) => {
       player.stop();
       break;
     case 'player-fade':
-      player.fadeOut(3);
+      player.fadeOut(player.state.fadeDurationSec);
       break;
     case 'toggle-audio-popover':
-      store.setUI({
-        openAudioItemId:
-          store.ui.openAudioItemId === btn.dataset.itemId ? null : btn.dataset.itemId,
-        openAssignItemId: null,
-        openLinkItemId: null,
-      });
+      store.setUI(
+        {
+          openAudioItemId:
+            store.ui.openAudioItemId === btn.dataset.itemId ? null : btn.dataset.itemId,
+          openAssignItemId: null,
+          openLinkItemId: null,
+        },
+        ['canvas']
+      );
       break;
     case 'pick-single-audio':
       pendingSingleAudioSongId = btn.dataset.songId;
@@ -1718,7 +3107,7 @@ document.addEventListener('click', (e) => {
       player.detachAudioFromSong(btn.dataset.songId);
       break;
     case 'toggle-sidebar':
-      store.setUI({ sidebarCollapsed: !store.ui.sidebarCollapsed });
+      store.setUI({ sidebarCollapsed: !store.ui.sidebarCollapsed }, ['topbar', 'sidebar']);
       break;
     case 'undo':
       store.undo();
@@ -1726,42 +3115,26 @@ document.addEventListener('click', (e) => {
     case 'redo':
       store.redo();
       break;
-    case 'toggle-lang':
-      store.setUI({ lang: store.ui.lang === 'th' ? 'en' : 'th' });
-      break;
-    case 'toggle-theme':
-      store.setUI({ theme: store.ui.theme === 'light' ? 'dark' : 'light' });
-      break;
     case 'open-settings':
+      store.setUI({ openTopMenu: null }, ['topbar']);
       openSettingsModal();
       break;
     case 'open-projects':
+      store.setUI({ openTopMenu: null }, ['topbar']);
       openProjectsModal();
       break;
     case 'open-export':
+      store.setUI({ openTopMenu: null }, ['topbar']);
       openExportModal();
       break;
-    case 'import-json':
-      elImportInput.value = '';
-      elImportInput.click();
-      break;
-    case 'reset-sample':
-      if (confirm(t('confirmReset'))) {
-        store.loadSample();
-        showToast(t('toastResetSample'));
-      }
-      break;
-    case 'new-project':
-      if (confirm(t('confirmNew'))) {
-        store.createBlank();
-        showToast(t('toastNewProject'));
-      }
-      break;
     case 'switch-tab':
-      store.setUI({ activeTab: btn.dataset.tab });
+      store.setUI({ activeTab: btn.dataset.tab }, ['sidebar']);
       break;
     case 'open-bulk-paste':
       openBulkPasteModal();
+      break;
+    case 'clear-canvas-search':
+      store.setUI({ canvasSearch: '' }, ['canvas']);
       break;
     case 'quick-place-song': {
       const lastSec = store.project.sections[store.project.sections.length - 1];
@@ -1784,7 +3157,7 @@ document.addEventListener('click', (e) => {
       break;
     }
     case 'switch-role-view':
-      store.setUI({ roleView: btn.dataset.view });
+      store.setUI({ roleView: btn.dataset.view }, ['canvas']);
       break;
     case 'add-section':
       store.addSection(`${t('sectionUntitled')} ${store.project.sections.length + 1}`);
@@ -1838,20 +3211,26 @@ document.addEventListener('click', (e) => {
       store.toggleSelectItem(btn.dataset.itemId, e.shiftKey);
       break;
     case 'toggle-assign-popover':
-      store.setUI({
-        openAssignItemId:
-          store.ui.openAssignItemId === btn.dataset.itemId ? null : btn.dataset.itemId,
-        openLinkItemId: null,
-        openAudioItemId: null,
-      });
+      store.setUI(
+        {
+          openAssignItemId:
+            store.ui.openAssignItemId === btn.dataset.itemId ? null : btn.dataset.itemId,
+          openLinkItemId: null,
+          openAudioItemId: null,
+        },
+        ['canvas']
+      );
       break;
     case 'toggle-link-popover':
-      store.setUI({
-        openLinkItemId:
-          store.ui.openLinkItemId === btn.dataset.itemId ? null : btn.dataset.itemId,
-        openAssignItemId: null,
-        openAudioItemId: null,
-      });
+      store.setUI(
+        {
+          openLinkItemId:
+            store.ui.openLinkItemId === btn.dataset.itemId ? null : btn.dataset.itemId,
+          openAssignItemId: null,
+          openAudioItemId: null,
+        },
+        ['canvas']
+      );
       setTimeout(() => {
         const input = elCanvas.querySelector('.link-popover input[name="url"]');
         if (input) input.focus();
@@ -1885,7 +3264,7 @@ document.addEventListener('click', (e) => {
   }
 });
 
-// Form submissions (Quick add asset)
+// Form submissions
 document.addEventListener('submit', (e) => {
   if (e.target.id === 'quick-add-asset-form') {
     e.preventDefault();
@@ -1908,17 +3287,20 @@ document.addEventListener('submit', (e) => {
     const url = e.target.querySelector('input[name="url"]').value;
     const label = e.target.querySelector('input[name="label"]').value;
     if (url.trim()) {
-      store.addLinkToSong(songId, url, label);
-      store.setUI({ openLinkItemId: null });
+      const ok = store.addLinkToSong(songId, url, label);
+      if (ok) store.setUI({ openLinkItemId: null }, ['canvas']);
     }
   }
 });
 
-// Live search, filter & player slider controls
+// Live search & smooth slider inputs (Granular — NEVER destroys Canvas or Player Dock!)
 document.addEventListener('input', (e) => {
   if (e.target.id === 'asset-search-input') {
-    store.setUI({ assetSearch: e.target.value });
+    store.setUI({ assetSearch: e.target.value }, ['sidebar']);
+  } else if (e.target.id === 'canvas-search-input') {
+    store.setUI({ canvasSearch: e.target.value }, ['canvas']);
   } else if (e.target.id === 'player-seek-slider') {
+    isUserSeeking = true;
     player.seek(Number(e.target.value));
   } else if (e.target.id === 'player-song-vol') {
     player.setSongVolume(Number(e.target.value));
@@ -1928,22 +3310,39 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('change', (e) => {
+  if (e.target.id === 'player-seek-slider') {
+    isUserSeeking = false;
+    return;
+  }
   if (e.target.id === 'player-spacebar-arm') {
     player.setSpacebarArmed(e.target.checked);
     return;
   }
+  if (e.target.id === 'player-safe-go') {
+    player.setSafeGoLock(e.target.checked);
+    return;
+  }
+  if (e.target.id === 'player-fade-dur') {
+    player.setFadeDuration(Number(e.target.value));
+    return;
+  }
+  if (e.target.id === 'toggle-stage-zoom') {
+    store.setUI({ stageZoom: e.target.checked }, ['canvas']);
+    return;
+  }
   if (e.target.dataset.selectFolderAudio) {
     const songId = e.target.dataset.selectFolderAudio;
-    store.updateSong(songId, { audioFileName: e.target.value });
-    store.setUI({ openAudioItemId: null });
+    store.updateSong(songId, { audioFileName: e.target.value }, { scopes: ['canvas'] });
+    store.setUI({ openAudioItemId: null }, ['canvas']);
+    player._preloadStandby();
     return;
   }
   if (e.target.id === 'toggle-show-placed') {
-    store.setUI({ showPlacedSongs: e.target.checked });
+    store.setUI({ showPlacedSongs: e.target.checked }, ['sidebar']);
     return;
   }
   if (e.target.id === 'artist-filter-select') {
-    store.setUI({ artistFilterId: e.target.value });
+    store.setUI({ artistFilterId: e.target.value }, ['canvas']);
     return;
   }
   if (e.target.id === 'multi-move-section-select') {
@@ -1954,7 +3353,7 @@ document.addEventListener('change', (e) => {
     return;
   }
 
-  // Inline edits on canvas (commit on change/blur)
+  // Inline edits on canvas
   if (e.target.dataset.editSectionTitle) {
     store.updateSection(e.target.dataset.editSectionTitle, { title: e.target.value.trim() || 'Section' });
   } else if (e.target.dataset.editSongTitle) {
@@ -1963,7 +3362,7 @@ document.addEventListener('change', (e) => {
     const sec = parseDurationToSec(e.target.value);
     store.updateSong(e.target.dataset.editSongDuration, { durationSec: sec });
   } else if (e.target.dataset.editSongNotes) {
-    store.updateSong(e.target.dataset.editSongNotes, { notes: e.target.value });
+    store.updateSong(e.target.dataset.editSongNotes, { notes: e.target.value }, { scopes: ['canvas'] });
   } else if (e.target.dataset.editItemTitle) {
     store.updateItem(e.target.dataset.editItemTitle, { title: e.target.value });
   } else if (e.target.dataset.editItemDuration) {
@@ -1997,18 +3396,18 @@ elSingleAudioInput.addEventListener('change', async (e) => {
   if (!file || !songId) return;
   const t = createTranslator(store.ui.lang);
   await player.attachSingleFileToSong(songId, file);
-  store.setUI({ openAudioItemId: null });
+  store.setUI({ openAudioItemId: null }, ['canvas']);
   showToast(t('toastAudioAttached', { name: file.name }));
 });
 
-// Keyboard shortcuts (Undo / Redo / Escape / Armed Spacebar)
-document.addEventListener('keydown', (e) => {
+// Keyboard shortcuts (Undo/Redo, Escape, Armed Show Control Keys)
+document.addEventListener('keydown', async (e) => {
   if (e.key === 'Escape') {
     if (elModalRoot.innerHTML) closeModal();
+    else if (store.ui.openTopMenu) store.setUI({ openTopMenu: null }, ['topbar']);
     else if (store.ui.openAssignItemId || store.ui.openLinkItemId || store.ui.openAudioItemId) {
-      store.setUI({ openAssignItemId: null, openLinkItemId: null, openAudioItemId: null });
-    }
-    else if (store.ui.selectedItemIds.size > 0) store.clearSelection();
+      store.setUI({ openAssignItemId: null, openLinkItemId: null, openAudioItemId: null }, ['canvas']);
+    } else if (store.ui.selectedItemIds.size > 0) store.clearSelection();
     return;
   }
 
@@ -2016,10 +3415,37 @@ document.addEventListener('keydown', (e) => {
   const isEditing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   if (isEditing) return;
 
-  if (e.code === 'Space' && player.state.spacebarArmed && !elModalRoot.innerHTML) {
-    e.preventDefault();
-    player.togglePlayPause();
-    return;
+  // Armed Live Show Control Shortcuts
+  if (player.state.spacebarArmed && !elModalRoot.innerHTML) {
+    if (e.code === 'Space') {
+      e.preventDefault();
+      player.togglePlayPause();
+      return;
+    }
+    if (e.code === 'Enter') {
+      e.preventDefault();
+      const t = createTranslator(store.ui.lang);
+      const res = await player.goStandby();
+      if (!res.ok && res.reason === 'playing_locked') {
+        showToast(t('safeGoBlockedToast'));
+      }
+      return;
+    }
+    if (e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      player.fadeOut(player.state.fadeDurationSec);
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      player.stepStandby(-1);
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      player.stepStandby(1);
+      return;
+    }
   }
 
   if (store.ui.mode === 'edit' && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
@@ -2030,10 +3456,11 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ============================================================
-// DRAG & DROP ENGINE (Reorder, Multi-Select Block Move, Tag Assign)
+// DRAG & DROP ENGINE (Optimized — Zero Redundant DOM Thrashing)
 // ============================================================
 
 function clearDragIndicators() {
+  lastDragIndicatorKey = '';
   document
     .querySelectorAll('.drop-before, .drop-after, .tag-drop-target, .cell-drop-target, .drag-over-empty, .dragging')
     .forEach((el) => {
@@ -2046,7 +3473,6 @@ document.addEventListener('dragstart', (e) => {
     e.preventDefault();
     return;
   }
-  // Don't start drag when selecting text inside inputs/textareas
   if (['INPUT', 'TEXTAREA', 'BUTTON', 'SELECT'].includes(e.target.tagName)) {
     e.preventDefault();
     return;
@@ -2084,12 +3510,14 @@ document.addEventListener('dragend', () => {
 document.addEventListener('dragover', (e) => {
   if (!currentDrag) return;
 
-  // Case 1: Dragging an Artist/Musician/Tech tag onto a Song row -> highlight row & matching column cell!
   if (currentDrag.kind === 'pool-tag') {
     const songRow = e.target.closest('.cue-row.type-song');
+    const key = songRow ? `tag:${songRow.dataset.itemId}:${currentDrag.category}` : 'none';
+    if (songRow) e.preventDefault();
+    if (key === lastDragIndicatorKey) return;
     clearDragIndicators();
+    lastDragIndicatorKey = key;
     if (songRow) {
-      e.preventDefault();
       songRow.classList.add('tag-drop-target');
       const targetCell = songRow.querySelector(`td[data-drop-category="${currentDrag.category}"]`);
       if (targetCell) targetCell.classList.add('cell-drop-target');
@@ -2097,13 +3525,15 @@ document.addEventListener('dragover', (e) => {
     return;
   }
 
-  // Case 2: Dragging a pool-song or canvas-item(s) onto a row or section dropzone
   const row = e.target.closest('.cue-row');
   if (row) {
     e.preventDefault();
-    clearDragIndicators();
     const rect = row.getBoundingClientRect();
     const before = e.clientY < rect.top + rect.height / 2;
+    const key = `row:${row.dataset.itemId}:${before ? 'before' : 'after'}`;
+    if (key === lastDragIndicatorKey) return;
+    clearDragIndicators();
+    lastDragIndicatorKey = key;
     row.classList.add(before ? 'drop-before' : 'drop-after');
     return;
   }
@@ -2111,7 +3541,10 @@ document.addEventListener('dragover', (e) => {
   const dropzone = e.target.closest('[data-section-dropzone]');
   if (dropzone) {
     e.preventDefault();
+    const key = `zone:${dropzone.dataset.sectionDropzone}`;
+    if (key === lastDragIndicatorKey) return;
     clearDragIndicators();
+    lastDragIndicatorKey = key;
     dropzone.classList.add('drag-over-empty');
   }
 });
@@ -2120,7 +3553,6 @@ document.addEventListener('drop', (e) => {
   if (!currentDrag) return;
   const drag = currentDrag;
 
-  // Drop tag onto song row
   if (drag.kind === 'pool-tag') {
     const songRow = e.target.closest('.cue-row.type-song');
     clearDragIndicators();
@@ -2132,7 +3564,6 @@ document.addEventListener('drop', (e) => {
     return;
   }
 
-  // Drop song or canvas item(s) onto a row
   const row = e.target.closest('.cue-row');
   if (row) {
     e.preventDefault();
@@ -2156,7 +3587,6 @@ document.addEventListener('drop', (e) => {
     return;
   }
 
-  // Drop into section body (end of section)
   const dropzone = e.target.closest('[data-section-dropzone]');
   if (dropzone) {
     e.preventDefault();
@@ -2172,36 +3602,75 @@ document.addEventListener('drop', (e) => {
   }
 });
 
-// Subscribe, Init IndexedDB & Live Audio Player
-let lastPlayerStructuralKey = '';
-player.subscribe(() => {
-  const key = [
-    player.state.activeItemId,
-    player.state.standbyItemId,
-    player.state.status,
-    player.folderName,
-    player.folderPermission,
-    player.folderFiles.size,
-    player.blobMeta.size,
-  ].join('|');
+// ============================================================
+// SUBSCRIPTIONS, AUTO-SCROLL, BEFOREPRINT & BEFOREUNLOAD SAFETY
+// ============================================================
 
-  if (key !== lastPlayerStructuralKey) {
-    lastPlayerStructuralKey = key;
-    renderAll();
+let lastActiveItemId = null;
+
+player.subscribe((p, kind) => {
+  if (kind === 'tick' || kind === 'volume') {
+    patchPlayerDockTick();
+    return;
+  }
+  if (kind === 'eq') {
+    // Only refresh player dock EQ highlight without touching open EQ modal
+    if (!openEqSongId) {
+      render(store, new Set(['player', 'canvas']));
+    }
+    return;
+  }
+
+  // Structural change (active cue, standby, status, folder)
+  const activeChanged = p.state.activeItemId !== lastActiveItemId;
+  lastActiveItemId = p.state.activeItemId;
+
+  // Keep Wake Lock engaged while actively playing audio even in Edit Mode
+  if (store.ui.mode === 'show' || p.isActivelyPlaying()) {
+    p.setWakeLock(true);
   } else {
-    // Fast dock-only update during timeupdate (no full table re-render!)
-    renderPlayerDock();
+    p.setWakeLock(false);
+  }
+
+  render(store, new Set(['topbar', 'canvas', 'player']));
+
+  // Auto-scroll to ON AIR row in Show Mode when active cue changes
+  if (activeChanged && store.ui.mode === 'show' && p.state.activeItemId) {
+    requestAnimationFrame(() => {
+      const row = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(p.state.activeItemId)}"]`);
+      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
   }
 });
 
-// Live wall clock updater for Show Mode
+// Live wall clock & schedule variance updater for Show Mode
 setInterval(() => {
   const clockEl = document.getElementById('live-wall-clock');
   if (clockEl) {
     clockEl.textContent = new Date().toLocaleTimeString('en-GB', { hour12: false });
   }
+  const varEl = document.getElementById('live-schedule-variance');
+  if (varEl && player.state.activeItemId) {
+    const t = createTranslator(store.ui.lang);
+    const activeSummary = getItemSummary(player.state.activeItemId);
+    const html = getScheduleVarianceBadge(activeSummary, t);
+    if (html) varEl.innerHTML = html;
+  }
 }, 1000);
 
-store.subscribe(renderAll);
-renderAll();
+// Ensure Cmd+P / Ctrl+P directly from keyboard ALSO prints the clean configured Print Sheet!
+window.addEventListener('beforeprint', () => {
+  preparePrintSheet();
+});
+
+// Protect against accidental tab close / reload while audio is ON AIR
+window.addEventListener('beforeunload', (e) => {
+  if (player.isActivelyPlaying()) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+store.subscribe(render);
+render(store, new Set(['all']));
 store.initDB().then(() => player.init());

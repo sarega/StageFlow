@@ -1,0 +1,48 @@
+# Changelog
+
+All notable changes to **StageFlow — Concert Run-of-Show Organizer & Live Cue Player** are documented in this file.
+
+## [2.0.0] - 2026-12-25
+### Added
+- **Web Audio Dual-Deck Engine & Live DSP (`js/player.js`, `js/store.js`)**
+  - Dual-deck playback architecture with configurable fade-out duration and smooth gain ramping
+  - Per-song **4-Band Parametric EQ** (`LOW 80Hz`, `LO-MID 350Hz`, `HI-MID 2.5kHz`, `HIGH 8kHz`) with presets, live frequency response curve graph, and active DSP indicator badge
+  - Real-time **VU Output Level Meter** (`getOutputLevel`)
+  - **Audio Output Device Selection** (`setSinkId` where supported by browser)
+  - **Preflight Audio Check** showing missing/unlinked tracks before showtime
+  - **Safe GO Lock**, **Screen Wake Lock API** (keeps screen awake during Show Mode), and **Media Session API** integration
+  - Floating Mini-Player / Live Playback Deck enhancements
+- **Dedicated Print / PDF Sheet Engine (`js/export.js`, `index.html`, `styles.css`)**
+  - Dedicated `#print-sheet-root` clean table generator eliminating `<input>`/`<textarea>` clipping in PDF exports
+  - Dynamic `@page` orientation (`Landscape` / `Portrait`) with smart column presets and customizable column selection (`printPrefs`)
+  - Preset-aware CSV and LINE summary exports
+- **IndexedDB v3 Storage Optimization (`js/db.js`)**
+  - Separated `audioMeta` object store from `audioFiles` Blobs for fast metadata loading
+  - Added `dbCopyAudioBlob` (preserves attached audio when duplicating projects) and `dbCleanupOrphanAudioBlobs`
+  - Added multi-tab `onversionchange` safety handling
+- **UI/UX & Performance Overhaul (`js/app.js`, `styles.css`, `js/i18n.js`)**
+  - Clean 3-zone topbar with Project Quick-Switcher dropdown and consolidated More menu (`v2.0.0` version readout)
+  - Zero-dependency inline SVG icon system
+  - Canvas search bar with instant clear button
+  - Scoped rendering (`emit(scopes)`) and O(1) song lookup index for smooth editing on 50+ song concerts
+
+## [1.0.4] - 2026-12-25
+### Changed
+- Optimized topbar, canvas toolbar, sidebar width, and cue-sheet table density for 13-inch laptops (`a615a86`).
+
+## [1.0.3] - 2026-12-25
+### Fixed
+- Forced clean white-paper print/PDF styles even when Dark Theme or Show Mode is active (`bf2a3ac`).
+
+## [1.0.2] - 2026-12-25
+### Fixed
+- Prevented modals from accidentally closing when dragging text selection outside the modal card onto the backdrop (`0821e0a`).
+
+## [1.0.1] - 2026-12-25
+### Fixed
+- Preserved scroll positions of the left Asset Pool, right Cue-Sheet Canvas, and horizontal table wrapper across drag-and-drop updates (`8f0d12c`).
+- Hid already-placed songs in the left Song Pool by default (with count indicator and persisted preference).
+
+## [1.0.0] - 2026-12-25
+### Added
+- Initial release of StageFlow (`f41db61`): Production Cue-Sheet Table, Bulk Paste Songs, Drag-to-Assign Artists/Band/Tech Specs, Multi-Select Block Move, MC & Break blocks, Optional Duration Rollup, Backing Track links, IndexedDB Multi-Project Manager, Bilingual TH/EN, Light/Dark Theme, Show Runner Mode, and Local Audio Player.

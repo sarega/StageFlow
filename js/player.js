@@ -8,6 +8,7 @@ import {
   dbDeleteSetting,
 } from './db.js';
 import { normalizeSongEq } from './store.js';
+import { isAiffFileName, isAiffArrayBuffer, aiffBufferToWavBlob } from './aiffToWav.js';
 
 const AUDIO_EXT_RE = /\.(wav|mp3|m4a|aac|ogg|flac|webm|aiff?)$/i;
 const FOLDER_KEY = 'audioFolderHandle';
@@ -909,23 +910,49 @@ export class LiveAudioPlayer {
     return { playable: false, source: 'none', fileName: '' };
   }
 
+  async _blobToPlayableSrc(blob, fileName = '') {
+    if (isAiffFileName(fileName) || /aiff?/i.test(blob.type || '')) {
+      const buf = await blob.arrayBuffer();
+      if (isAiffArrayBuffer(buf)) {
+        const wavBlob = aiffBufferToWavBlob(buf);
+        return { url: URL.createObjectURL(wavBlob), isObjectUrl: true };
+      }
+    }
+    return { url: URL.createObjectURL(blob), isObjectUrl: true };
+  }
+
   async _resolveAudioSrcForSong(song) {
     if (song.audioFileName && this.folderFiles.has(song.audioFileName)) {
       const entry = this.folderFiles.get(song.audioFileName);
       if (typeof entry === 'string' && isTauriRuntime()) {
+        const assetUrl = window.__TAURI__.core.convertFileSrc(entry);
+        if (isAiffFileName(song.audioFileName)) {
+          try {
+            const res = await fetch(assetUrl);
+            if (res.ok) {
+              const buf = await res.arrayBuffer();
+              if (isAiffArrayBuffer(buf)) {
+                const wavBlob = aiffBufferToWavBlob(buf);
+                return { url: URL.createObjectURL(wavBlob), isObjectUrl: true };
+              }
+            }
+          } catch {
+            // fallback to native asset URL below
+          }
+        }
         return {
-          url: window.__TAURI__.core.convertFileSrc(entry),
+          url: assetUrl,
           isObjectUrl: false,
         };
       }
       if (entry && typeof entry.getFile === 'function') {
         const file = await entry.getFile();
-        return { url: URL.createObjectURL(file), isObjectUrl: true };
+        return await this._blobToPlayableSrc(file, file.name || song.audioFileName);
       }
     }
     const record = await dbGetAudioBlob(song.id);
     if (record && record.blob) {
-      return { url: URL.createObjectURL(record.blob), isObjectUrl: true };
+      return await this._blobToPlayableSrc(record.blob, record.fileName || song.audioFileName);
     }
     return null;
   }

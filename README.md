@@ -3,6 +3,7 @@
 เว็บแอปจัดคิวคอนเสิร์ตและรันคิวโชว์หน้างานแบบ 100% Static Web App (ไม่ต้องติดตั้งไลบรารี ไม่ต้องมีเซิร์ฟเวอร์ โฮสต์ฟรีบน GitHub Pages ได้ทันที)
 
 - 🌐 **Live App:** https://sarega.github.io/StageFlow/
+- 📖 **คู่มือการใช้งาน (ฉบับผู้เริ่มต้น):** อ่านวิธีใช้ทุกส่วนแบบละเอียดใน [USER_GUIDE.md](./USER_GUIDE.md)
 - 📋 **Version History:** ดูรายละเอียดการอัปเดตทั้งหมดใน [CHANGELOG.md](./CHANGELOG.md)
 
 ## ฟีเจอร์หลัก (Key Features)

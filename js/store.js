@@ -88,7 +88,7 @@ export class ConcertStore {
       sidebarCollapsed: Boolean(prefs.sidebarCollapsed),
       activeTab: 'songs', // songs | artists | musicians | specs
       assetSearch: '',
-      showPlacedSongs: true,
+      showPlacedSongs: prefs.showPlacedSongs ?? false,
       roleView: 'all', // all | mc | tech | artist
       artistFilterId: 'all',
       selectedItemIds: new Set(),
@@ -152,6 +152,7 @@ export class ConcertStore {
           lang: this.ui.lang,
           theme: this.ui.theme,
           sidebarCollapsed: this.ui.sidebarCollapsed,
+          showPlacedSongs: this.ui.showPlacedSongs,
           activeProjectId: this.project?.id || null,
         })
       );
@@ -196,7 +197,9 @@ export class ConcertStore {
 
   setUI(patch) {
     Object.assign(this.ui, patch);
-    if ('lang' in patch || 'theme' in patch || 'sidebarCollapsed' in patch) this._savePrefs();
+    if ('lang' in patch || 'theme' in patch || 'sidebarCollapsed' in patch || 'showPlacedSongs' in patch) {
+      this._savePrefs();
+    }
     this.emit();
   }
 

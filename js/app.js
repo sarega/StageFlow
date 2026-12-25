@@ -316,7 +316,9 @@ function renderSidebar(t) {
       .join('');
   }
 
-  // Preserve search focus if already typing in sidebar
+  // Preserve search focus AND scroll position of the asset list
+  const prevList = elSidebar.querySelector('.asset-list');
+  const savedListScroll = prevList ? prevList.scrollTop : 0;
   const activeEl = document.activeElement;
   const wasSearchFocused = activeEl && activeEl.id === 'asset-search-input';
   const searchCursor = wasSearchFocused ? activeEl.selectionStart : null;
@@ -356,7 +358,7 @@ function renderSidebar(t) {
         ui.activeTab === 'songs'
           ? `<label class="checkbox-row">
               <input type="checkbox" id="toggle-show-placed" ${ui.showPlacedSongs ? 'checked' : ''} />
-              <span>${esc(t('showPlacedSongs'))}</span>
+              <span>${esc(t('showPlacedSongs'))} (${placedIds.size})</span>
             </label>`
           : ''
       }
@@ -367,6 +369,11 @@ function renderSidebar(t) {
 
     <div class="asset-list">${listHtml}</div>
   `;
+
+  const newList = elSidebar.querySelector('.asset-list');
+  if (newList) {
+    newList.scrollTop = savedListScroll;
+  }
 
   if (wasSearchFocused) {
     const newInput = document.getElementById('asset-search-input');
@@ -872,6 +879,11 @@ function renderCanvas(t) {
     })
     .join('');
 
+  // Preserve vertical & horizontal scroll positions of canvas before re-rendering
+  const savedCanvasScrollTop = elCanvas.scrollTop;
+  const prevTableWrap = elCanvas.querySelector('.table-scroll-wrap');
+  const savedTableScrollLeft = prevTableWrap ? prevTableWrap.scrollLeft : 0;
+
   elCanvas.innerHTML = `
     <div class="print-only-header">
       <h1 style="margin:0 0 4px;font-size:18px;">${esc(project.meta.title)}</h1>
@@ -946,6 +958,12 @@ function renderCanvas(t) {
       </div>
     </div>
   `;
+
+  elCanvas.scrollTop = savedCanvasScrollTop;
+  const newTableWrap = elCanvas.querySelector('.table-scroll-wrap');
+  if (newTableWrap) {
+    newTableWrap.scrollLeft = savedTableScrollLeft;
+  }
 }
 
 function renderAssignPopover(song, assets, t) {

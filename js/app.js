@@ -187,7 +187,7 @@ function renderTopbar(t) {
           : ''
       }
       <div class="brand-badge" title="${esc(t('appName'))}">SF</div>
-      <div class="project-heading" data-action="open-settings" title="${esc(t('projectSettings'))}">
+      <div class="project-heading" data-action="open-settings" title="${esc(project.meta.title)}${project.meta.subtitle ? ' — ' + esc(project.meta.subtitle) : ''} (${esc(t('projectSettings'))})">
         <div class="project-title">${esc(project.meta.title)}</div>
         <div class="project-subtitle">${esc(project.meta.subtitle || t('appSubtitle'))}</div>
       </div>
@@ -199,34 +199,43 @@ function renderTopbar(t) {
     </div>
 
     <div class="topbar-stats">
-      <div class="stat-pill">
-        <span>🎵 ${esc(t('totalSongs'))}:</span>
+      <div class="stat-pill" title="${esc(t('totalSongs'))}: ${stats.queuedSongs}${stats.unplacedSongs > 0 ? ' • ' + stats.unplacedSongs + ' ' + esc(t('unplacedSongs')) : ''}">
+        <span>🎵</span>
         <strong>${stats.queuedSongs}</strong>
-        ${!isShowMode && stats.unplacedSongs > 0 ? `<span>(${stats.unplacedSongs} ${esc(t('unplacedSongs'))})</span>` : ''}
+        ${!isShowMode && stats.unplacedSongs > 0 ? `<span class="stat-muted">(+${stats.unplacedSongs})</span>` : ''}
       </div>
-      <div class="stat-pill ${overTarget ? 'warn' : ''}">
-        <span>⏱ ${esc(t('totalDuration'))}:</span>
+      <div class="stat-pill ${overTarget ? 'warn' : ''}" title="${esc(t('totalDuration'))}: ${esc(formatSecToHuman(stats.totalSec, ui.lang))} / ${esc(formatSecToHuman(targetSec, ui.lang))}">
+        <span>⏱</span>
         <strong>${esc(formatSecToHuman(stats.totalSec, ui.lang))}</strong>
-        <span>/ ${esc(formatSecToHuman(targetSec, ui.lang))}</span>
-        ${stats.estimatedEnd ? `<span>• ${esc(t('estimatedEnd'))} ${esc(stats.estimatedEnd)}</span>` : ''}
+        <span class="stat-muted">/ ${esc(formatSecToHuman(targetSec, ui.lang))}</span>
+        ${stats.estimatedEnd ? `<span class="stat-end">→ ${esc(stats.estimatedEnd)}</span>` : ''}
       </div>
     </div>
 
     <div class="topbar-actions">
-      <button class="btn" data-action="open-audio-manager" title="${esc(folderBtnTitle)}">
-        <span class="folder-status-dot ${folderDotClass}"></span>
-        <span>🎧 ${esc(t('audioFolderBtn'))}</span>
-      </button>
       ${
         !isShowMode
-          ? `<button class="btn btn-icon" data-action="undo" ${store.history.length === 0 ? 'disabled' : ''} title="${esc(t('undo'))} (Ctrl/Cmd+Z)">↶</button>
-             <button class="btn btn-icon" data-action="redo" ${store.future.length === 0 ? 'disabled' : ''} title="${esc(t('redo'))} (Ctrl/Cmd+Shift+Z)">↷</button>`
+          ? `<div class="btn-group-tight">
+               <button class="btn btn-icon" data-action="undo" ${store.history.length === 0 ? 'disabled' : ''} title="${esc(t('undo'))} (Ctrl/Cmd+Z)">↶</button>
+               <button class="btn btn-icon" data-action="redo" ${store.future.length === 0 ? 'disabled' : ''} title="${esc(t('redo'))} (Ctrl/Cmd+Shift+Z)">↷</button>
+             </div>`
           : ''
       }
-      <button class="btn lang-toggle" data-action="toggle-lang" title="Switch Thai / English">${ui.lang === 'th' ? 'TH / EN' : 'EN / TH'}</button>
+      <button class="btn btn-compact" data-action="open-audio-manager" title="${esc(folderBtnTitle)}">
+        <span class="folder-status-dot ${folderDotClass}"></span>
+        <span>🎧</span>
+        <span class="btn-label-md">${esc(t('audioFolderBtn'))}</span>
+      </button>
+      <button class="btn btn-compact" data-action="open-projects" title="${esc(t('projectsBtn'))}">
+        <span>📁</span>
+        <span class="btn-label-md">${esc(t('projectsBtn'))}</span>
+      </button>
+      <button class="btn btn-primary btn-compact" data-action="open-export" title="${esc(t('exportBtn'))}">
+        <span>⬇</span>
+        <span>${esc(t('exportBtn'))}</span>
+      </button>
+      <button class="btn btn-icon lang-toggle" data-action="toggle-lang" title="Switch Thai / English">${ui.lang.toUpperCase()}</button>
       <button class="btn btn-icon" data-action="toggle-theme" title="${esc(ui.theme === 'light' ? t('themeDark') : t('themeLight'))}">${ui.theme === 'light' ? '🌙' : '☀️'}</button>
-      <button class="btn" data-action="open-projects">📁 ${esc(t('projectsBtn'))}</button>
-      <button class="btn btn-primary" data-action="open-export">⬇ ${esc(t('exportBtn'))}</button>
     </div>
   `;
 }
@@ -927,12 +936,12 @@ function renderCanvas(t) {
               <button class="btn btn-sm" data-action="add-section">${esc(t('addSectionBtn'))}</button>
               <button class="btn btn-sm" data-action="add-mc">${esc(t('addMCBtn'))}</button>
               <button class="btn btn-sm" data-action="add-break">${esc(t('addBreakBtn'))}</button>
-              <button class="btn btn-sm btn-ghost" data-action="expand-all">${esc(t('expandAll'))}</button>
-              <button class="btn btn-sm btn-ghost" data-action="collapse-all">${esc(t('collapseAll'))}</button>
+              <button class="btn btn-sm btn-ghost" data-action="expand-all" title="${esc(t('expandAll'))}">⊞</button>
+              <button class="btn btn-sm btn-ghost" data-action="collapse-all" title="${esc(t('collapseAll'))}">⊟</button>
             </div>`
           : `<div class="canvas-actions">
-              <button class="btn btn-sm btn-ghost" data-action="expand-all">${esc(t('expandAll'))}</button>
-              <button class="btn btn-sm btn-ghost" data-action="collapse-all">${esc(t('collapseAll'))}</button>
+              <button class="btn btn-sm btn-ghost" data-action="expand-all" title="${esc(t('expandAll'))}">⊞ ${esc(t('expandAll'))}</button>
+              <button class="btn btn-sm btn-ghost" data-action="collapse-all" title="${esc(t('collapseAll'))}">⊟ ${esc(t('collapseAll'))}</button>
             </div>`
       }
     </div>

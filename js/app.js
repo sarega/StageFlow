@@ -1393,6 +1393,9 @@ function openSettingsModal() {
     });
     closeModal();
   });
+
+  const titleInput = document.getElementById('set-title');
+  if (titleInput) titleInput.focus();
 }
 
 function openProjectsModal() {
@@ -1629,11 +1632,24 @@ function openExportModal() {
 // EVENT DELEGATION (Clicks, Inputs, Forms)
 // ============================================================
 
+let modalBackdropMouseDown = false;
+
+document.addEventListener('mousedown', (e) => {
+  modalBackdropMouseDown = e.target.classList.contains('modal-backdrop');
+});
+
 document.addEventListener('click', (e) => {
-  if (e.target.classList.contains('modal-backdrop') || e.target.closest('[data-modal-close-btn]')) {
+  if (e.target.closest('[data-modal-close-btn]')) {
+    modalBackdropMouseDown = false;
     closeModal();
     return;
   }
+  if (modalBackdropMouseDown && e.target.classList.contains('modal-backdrop')) {
+    modalBackdropMouseDown = false;
+    closeModal();
+    return;
+  }
+  modalBackdropMouseDown = false;
 
   const btn = e.target.closest('[data-action]');
   if (!btn) return;

@@ -1,6 +1,6 @@
 {
   "name": "stageflow",
-  "version": "2.1.4",
+  "version": "2.1.5",
   "private": true,
   "type": "module",
   "description": "StageFlow — Concert Run-of-Show Cue-Sheet Organizer & Live Backing Track Player",

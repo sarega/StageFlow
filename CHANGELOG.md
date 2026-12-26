@@ -2,6 +2,16 @@
 
 All notable changes to **StageFlow — Concert Run-of-Show Organizer & Live Cue Player** are documented in this file.
 
+## [2.1.5] - 2026-12-26
+### Fixed
+- **P0-01 Prevent Premature Fade & GO Until Target Audio Is Ready (`js/player.js`, `js/app.js`, `remote.html`):**
+  - Added authoritative `isStandbyReadyForFadeGo()` validation requiring genuine `READY` state, matching standby deck, song ID, file key, media revision, valid source, no media error, and sufficient `readyState` before starting any fade on audio-backed cues.
+  - Preserved normal `Fade & GO` behavior for non-audio cues (MC, Break, Changeover, and intentional Live Band songs without backing tracks).
+  - Rejected `Fade & GO` (`{ ok: false, reason: 'preload_not_ready' | 'preload_error' }`) without reducing active volume, locking fade, or auto-triggering later when target audio is still loading or errored; synchronized disabled/enabled button state across Mac Show Console and Wireless Remote.
+- **P0-02 Recover Standby Preload Safely After STOP (`js/player.js`):**
+  - Separated playback cancellation (`_generation`) from standby preload cancellation (`_preloadToken`) and added `_reconcileStandbyPreloadAfterStop()`.
+  - Prevented permanent `LOADING` lock when `STOP` occurs during async file resolution or media buffering, preserved valid `READY` standby cues without redundant reloads, scheduled non-blocking silent recovery when standby changes to an interrupted cue, and ensured audio remains silent until explicit `GO`.
+
 ## [2.1.4] - 2026-12-26
 ### Fixed
 - **P0-01 Fade & GO Target Consistency (`js/player.js`, `js/app.js`, `remote.html`, `styles.css`):**

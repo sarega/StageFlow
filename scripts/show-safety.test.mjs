@@ -149,13 +149,23 @@ function eventAudioFixture(count = 4) {
     return { url: u, isObjectUrl: true };
   };
 
-  // Track URL revocations safely
+  // Track URL revocations safely + polyfill rAF for fadeOut in Node
   const mockRevoke = (u) => { revokedUrls.add(u); };
   URL.revokeObjectURL = mockRevoke;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = setTimeout(() => fn(performance.now()), 5);
+    id.unref?.();
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
 
   const restore = () => {
     if (origCreate) URL.createObjectURL = origCreate;
     if (origRevoke) URL.revokeObjectURL = origRevoke;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
   };
 
   return { p, played, items, songs, createdUrls, revokedUrls, restore };
@@ -360,4 +370,496 @@ test('Portable .stageflow backup creates valid archive and rejects truncated fil
     () => restoreBackup(archive.slice(0, archive.size - 2), { importProject: async () => {} }),
     /Invalid backup|Incomplete backup/
   );
+});
+
+// =========================================================================
+// v2.1.5 Group A — Fade & GO Readiness (P0-01)
+// =========================================================================
+
+test('A1: Playing A + B LOADING rejects Fade & GO and keeps A playing at unchanged volume', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    let releaseB;
+    p._resolveAudioSrcForSong = async (song) => {
+      if (song.id === '1') {
+        return await new Promise((resolve) => { releaseB = resolve; });
+      }
+      return { url: `blob:${song.id}`, isObjectUrl: true };
+    };
+    p.decks[0].audio.readyState = 4;
+    await p.triggerCue('0');
+    assert.equal(p.state.status, 'playing');
+    assert.equal(p.state.standbyItemId, '1');
+    assert.equal(p.state.standbyPreloadState, 'loading');
+    const volBefore = p.activeDeck.audio.volume;
+
+    p._lastGoMs = 0;
+    const res = await p.fadeAndGo(0.05);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'preload_not_ready');
+    assert.equal(p.state.status, 'playing');
+    assert.equal(p.state.activeItemId, '0');
+    assert.equal(p.state.standbyItemId, '1');
+    assert.equal(p.isFadeLocked(), false);
+    assert.equal(p.activeDeck.audio.volume, volBefore);
+    assert.deepEqual(played, ['blob:0']);
+
+    // Even if B fails to resolve later, A must remain playing!
+    releaseB(null);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(p.state.status, 'playing');
+    assert.equal(p.state.standbyPreloadState, 'error');
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('A2: Playing A + B ERROR rejects Fade & GO and keeps A playing', async () => {
+  const { p, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 0;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 5));
+    p.standbyDeck.audio.dispatch('error');
+    assert.equal(p.state.standbyPreloadState, 'error');
+
+    p._lastGoMs = 0;
+    const res = await p.fadeAndGo(0.05);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'preload_error');
+    assert.equal(p.state.status, 'playing');
+    assert.equal(p.state.activeItemId, '0');
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('A3: Playing A + B IDLE with required audio rejects Fade & GO until genuine readiness', async () => {
+  const { p, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 0;
+    await p.triggerCue('0');
+    // Force standby preload state back to idle to simulate unstarted preload
+    p.state.standbyPreloadState = 'idle';
+    p.state.standbyPreloaded = false;
+    p.standbyDeck.preloadReady = false;
+
+    p._lastGoMs = 0;
+    const res = await p.fadeAndGo(0.05);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'preload_not_ready');
+    assert.equal(p.state.status, 'playing');
+    assert.equal(p.state.activeItemId, '0');
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('A4: Playing A + B READY performs normal Fade & GO and starts B exactly once', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(p.state.standbyPreloadState, 'ready');
+
+    p._lastGoMs = 0;
+    const res = await p.fadeAndGo(0.02);
+    assert.equal(res.ok, true);
+    assert.equal(p.state.activeItemId, '1');
+    assert.equal(p.state.status, 'playing');
+    assert.equal(played.filter((u) => u.includes('1.wav')).length, 1);
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('A5: Playing A + B with stale READY state or mismatched file key rejects Fade & GO', async () => {
+  const { p, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(p.state.standbyPreloadState, 'ready');
+
+    // Simulate media revision bump / stale file key while state still claims ready
+    p._mediaRevision++;
+    p._lastGoMs = 0;
+    const res = await p.fadeAndGo(0.05);
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'preload_not_ready');
+    assert.equal(p.state.status, 'playing');
+    assert.equal(p.state.activeItemId, '0');
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('A6: Playing A + MC/Break/Live Band without required audio allows Fade & GO normally', async () => {
+  const { p, items, songs, restore } = eventAudioFixture(3);
+  try {
+    // Cue 1 = MC, Cue 2 = Live Band song without audioFileName or BKT spec
+    items[1] = { item: { id: '1', type: 'mc', title: 'MC Talk', durationSec: 60 } };
+    songs[2].audioFileName = '';
+    p.folderFiles.delete('2.wav');
+
+    p.decks[0].audio.readyState = 4;
+    await p.triggerCue('0');
+    assert.equal(p.state.standbyItemId, '1');
+    assert.equal(p.isStandbyReadyForFadeGo('1').ready, true);
+
+    p._lastGoMs = 0;
+    const resMc = await p.fadeAndGo(0.02);
+    assert.equal(resMc.ok, true);
+    assert.equal(p.state.activeItemId, '1');
+    assert.equal(p.state.status, 'live_cue');
+
+    // Now play A again and target Live Band song '2'
+    await p.triggerCue('0');
+    p.setStandby('2');
+    assert.equal(p.isStandbyReadyForFadeGo('2').ready, true);
+    p._lastGoMs = 0;
+    const resLive = await p.fadeAndGo(0.02);
+    assert.equal(resLive.ok, true);
+    assert.equal(p.state.activeItemId, '2');
+    assert.equal(p.state.status, 'live_cue');
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('A7: Fade & GO rejected during LOADING does NOT auto-trigger when B later becomes READY', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 0;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(p.state.standbyPreloadState, 'loading');
+
+    p._lastGoMs = 0;
+    const rej = await p.fadeAndGo(0.02);
+    assert.equal(rej.ok, false);
+    assert.equal(rej.reason, 'preload_not_ready');
+
+    // Now B finishes loading -> becomes READY
+    p.standbyDeck.audio.readyState = 4;
+    p.standbyDeck.audio.dispatch('canplay');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    // Must NOT auto-transition! A is still playing!
+    assert.equal(p.state.activeItemId, '0');
+    assert.equal(p.state.status, 'playing');
+    assert.equal(played.length, 1);
+
+    // Explicit trigger now succeeds
+    p._lastGoMs = 0;
+    const ok = await p.fadeAndGo(0.02);
+    assert.equal(ok.ok, true);
+    assert.equal(p.state.activeItemId, '1');
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('A8: Simultaneous Keyboard and Remote Fade & GO produce only one fade and one playback', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 5));
+    p._lastGoMs = 0;
+
+    const [kbRes, remoteRes] = await Promise.all([p.fadeAndGo(0.04), p.fadeAndGo(0.04)]);
+    const oks = [kbRes.ok, remoteRes.ok].filter(Boolean);
+    assert.equal(oks.length, 1);
+    assert.equal(played.filter((u) => u.includes('1.wav')).length, 1);
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+// =========================================================================
+// v2.1.5 Group B — STOP During Preload (P0-02)
+// =========================================================================
+
+test('B1: STOP during pending file resolution does NOT leave permanent LOADING state', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    let releaseB;
+    p._resolveAudioSrcForSong = async (song) => {
+      if (song.id === '1') {
+        return await new Promise((resolve) => { releaseB = resolve; });
+      }
+      return { url: `blob:${song.id}`, isObjectUrl: true };
+    };
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    assert.equal(p.state.standbyPreloadState, 'loading');
+
+    p.stop();
+    assert.equal(p.state.status, 'idle');
+
+    // Now B finishes resolving -> must transition cleanly to READY without playing!
+    releaseB({ url: 'blob:1-resolved', isObjectUrl: true });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    assert.equal(p.state.status, 'idle');
+    assert.deepEqual(played, ['blob:0']);
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('B2: STOP during media buffering before canplay recovers cleanly to READY', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 0;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(p.state.standbyPreloadState, 'loading');
+
+    p.stop();
+    assert.equal(p.state.status, 'idle');
+
+    // Buffering completes after STOP
+    p.standbyDeck.audio.readyState = 4;
+    p.standbyDeck.audio.dispatch('canplay');
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    assert.equal(p.state.status, 'idle');
+    assert.equal(played.length, 1);
+    p.stop();
+  } finally {
+    restore();
+  }
+});
+
+test('B3: STOP when standby is already READY preserves READY state without redundant reload', async () => {
+  const { p, restore } = eventAudioFixture(2);
+  try {
+    let resolveCount = 0;
+    const origResolve = p._resolveAudioSrcForSong;
+    p._resolveAudioSrcForSong = async (song) => {
+      resolveCount++;
+      return origResolve(song);
+    };
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    const countBeforeStop = resolveCount;
+
+    p.stop();
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    assert.equal(resolveCount, countBeforeStop);
+  } finally {
+    restore();
+  }
+});
+
+test('B4: STOP during Fade & GO silences immediately, blocks delayed playback, keeps target for retry', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 5));
+    p._lastGoMs = 0;
+
+    const fadePromise = p.fadeAndGo(0.2);
+    await new Promise((r) => setTimeout(r, 20));
+    p.stop();
+    const res = await fadePromise;
+    assert.equal(res.ok, false);
+    assert.equal(p.state.status, 'idle');
+    assert.equal(p.state.standbyItemId, '1');
+    assert.equal(p.isFadeLocked(), false);
+
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(p.state.status, 'idle');
+    assert.equal(played.filter((u) => u.includes('blob:1')).length, 0);
+  } finally {
+    restore();
+  }
+});
+
+test('B5: STOP during active cue loading retains interrupted cue as Standby and preloads it', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    let releaseFirst;
+    let firstCall = true;
+    p._resolveAudioSrcForSong = async (song) => {
+      if (firstCall && song.id === '0') {
+        firstCall = false;
+        return await new Promise((resolve) => { releaseFirst = resolve; });
+      }
+      return { url: `blob:${song.id}-retry`, isObjectUrl: true };
+    };
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+
+    const pending = p.triggerCue('0');
+    p.stop();
+    releaseFirst({ url: 'blob:0-cancelled', isObjectUrl: true });
+    assert.equal((await pending).ok, false);
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(p.state.status, 'idle');
+    assert.equal(p.state.standbyItemId, '0');
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    assert.deepEqual(played, []);
+  } finally {
+    restore();
+  }
+});
+
+test('B6: Repeated STOP commands are idempotent and do not create excessive preloads or leaks', async () => {
+  const { p, restore } = eventAudioFixture(2);
+  try {
+    let preloadResolves = 0;
+    p._resolveAudioSrcForSong = async (song) => {
+      preloadResolves++;
+      return { url: `blob:${song.id}-${preloadResolves}`, isObjectUrl: true };
+    };
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    await new Promise((r) => setTimeout(r, 10));
+    const countAfterTrigger = preloadResolves;
+
+    for (let i = 0; i < 10; i++) p.stop();
+    assert.equal(preloadResolves, countAfterTrigger);
+    assert.equal(p.state.status, 'idle');
+    assert.equal(p.state.standbyPreloadState, 'ready');
+  } finally {
+    restore();
+  }
+});
+
+test('B7: STOP followed by rapid Standby changes allows only latest cue to become READY', async () => {
+  const { p, restore } = eventAudioFixture(6);
+  try {
+    const resolvers = new Map();
+    p._resolveAudioSrcForSong = (song) =>
+      new Promise((resolve) => {
+        resolvers.set(song.id, () => resolve({ url: `blob:${song.id}`, isObjectUrl: true }));
+      });
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+
+    p.stop();
+    for (let i = 1; i <= 5; i++) p.setStandby(String(i));
+    // Resolve stale cues first
+    for (let i = 1; i <= 4; i++) resolvers.get(String(i))?.();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(p.state.standbyPreloadState, 'loading');
+
+    // Resolve latest cue '5'
+    resolvers.get('5')?.();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    assert.equal(p.standbyDeck.preloadedSongId, '5');
+  } finally {
+    restore();
+  }
+});
+
+test('B8: STOP on final cue does not wrap to first cue and resets preload to IDLE', async () => {
+  const { p, restore } = eventAudioFixture(2);
+  try {
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('1'); // final cue
+    assert.equal(p.state.standbyItemId, null);
+
+    p.stop();
+    assert.equal(p.state.standbyItemId, null);
+    assert.equal(p.state.standbyPreloadState, 'idle');
+  } finally {
+    restore();
+  }
+});
+
+test('B9: Preload failure after STOP transitions to ERROR with functional Retry', async () => {
+  const { p, restore } = eventAudioFixture(2);
+  try {
+    let failB = true;
+    let releaseB;
+    p._resolveAudioSrcForSong = async (song) => {
+      if (song.id === '1') {
+        if (failB) {
+          return await new Promise((resolve) => { releaseB = resolve; });
+        }
+        return { url: 'blob:1-ok', isObjectUrl: true };
+      }
+      return { url: `blob:${song.id}`, isObjectUrl: true };
+    };
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    p.stop();
+
+    releaseB(null); // fail!
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(p.state.standbyPreloadState, 'error');
+
+    failB = false;
+    await p.retryStandbyPreload();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    assert.equal(p.state.status, 'idle');
+  } finally {
+    restore();
+  }
+});
+
+test('B10: STOP followed by successful preload keeps audio silent until explicit GO', async () => {
+  const { p, played, restore } = eventAudioFixture(2);
+  try {
+    let releaseB;
+    p._resolveAudioSrcForSong = async (song) => {
+      if (song.id === '1') {
+        return await new Promise((resolve) => { releaseB = resolve; });
+      }
+      return { url: `blob:${song.id}`, isObjectUrl: true };
+    };
+    p.decks[0].audio.readyState = 4;
+    p.decks[1].audio.readyState = 4;
+    await p.triggerCue('0');
+    p.stop();
+    releaseB({ url: 'blob:1-silent', isObjectUrl: true });
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(p.state.standbyPreloadState, 'ready');
+    assert.equal(p.state.status, 'idle');
+    assert.equal(p.activeDeck.audio.paused, true);
+    assert.equal(p.standbyDeck.audio.paused, true);
+    assert.deepEqual(played, ['blob:0']);
+
+    p._lastGoMs = 0;
+    const goRes = await p.goStandby();
+    assert.equal(goRes.ok, true);
+    assert.equal(p.state.activeItemId, '1');
+    assert.equal(p.state.status, 'playing');
+    p.stop();
+  } finally {
+    restore();
+  }
 });

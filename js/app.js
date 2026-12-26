@@ -123,6 +123,7 @@ function buildLiveBroadcastPayload() {
       ? `${player.state.fadeTargetSnapshot.badge} ${player.state.fadeTargetSnapshot.title}`
       : '',
     standbyPreloadState: player.state.standbyPreloadState,
+    fadeGoReady: player.isStandbyReadyForFadeGo(player.state.standbyItemId).ready,
     status: player.state.status,
     currentTime: player.state.currentTime,
     duration: player.state.duration,
@@ -990,7 +991,13 @@ function renderCanvas(t, computed) {
           </button>
           ${
             isPlayingAudio && standbySummary && !player.isFadeLocked()
-              ? `<button class="btn-fade-go" data-action="player-fade-go" title="${esc(t('fadeAndGoBtn'))}">${esc(t('fadeAndGoBtn'))} (${player.state.fadeDurationSec}s)</button>`
+              ? (() => {
+                  const fadeReady = player.isStandbyReadyForFadeGo(player.state.standbyItemId).ready;
+                  const fadeTitle = fadeReady
+                    ? t('fadeAndGoBtn')
+                    : player.state.standbyPreloadError || 'รอเพลงถัดไปโหลดพร้อม (PRELOADED)';
+                  return `<button class="btn-fade-go" data-action="player-fade-go" ${fadeReady ? '' : 'disabled'} title="${esc(fadeTitle)}">${esc(t('fadeAndGoBtn'))} (${player.state.fadeDurationSec}s)</button>`;
+                })()
               : ''
           }
         </div>
@@ -4325,6 +4332,7 @@ function patchStandbyInPlace(prevStandbyId, nextStandbyId, { shouldScroll = fals
       }
 
       const shouldShowFadeGo = isPlayingAudio && Boolean(standbySummary) && !isLocked;
+      const fadeReady = shouldShowFadeGo ? player.isStandbyReadyForFadeGo(nextStandbyId).ready : false;
       let fadeGoBtn = goStack.querySelector('.btn-fade-go');
       if (shouldShowFadeGo) {
         if (!fadeGoBtn) {
@@ -4333,7 +4341,10 @@ function patchStandbyInPlace(prevStandbyId, nextStandbyId, { shouldScroll = fals
           fadeGoBtn.dataset.action = 'player-fade-go';
           goStack.appendChild(fadeGoBtn);
         }
-        fadeGoBtn.title = t('fadeAndGoBtn');
+        fadeGoBtn.disabled = !fadeReady;
+        fadeGoBtn.title = fadeReady
+          ? t('fadeAndGoBtn')
+          : player.state.standbyPreloadError || 'รอเพลงถัดไปโหลดพร้อม (PRELOADED)';
         fadeGoBtn.textContent = `${t('fadeAndGoBtn')} (${player.state.fadeDurationSec}s)`;
       } else if (fadeGoBtn) {
         fadeGoBtn.remove();

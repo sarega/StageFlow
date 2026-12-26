@@ -212,6 +212,8 @@ export class LiveAudioPlayer {
     this._mediaRevision = 0;
     this._queueEnded = false;
     this._preloadToken = 0;
+    this._preloadInFlight = false;
+    this._preloadInFlightItemId = null;
     this._listeners = new Set();
 
     this._bindDeckEvents(this.decks[0]);
@@ -1050,6 +1052,56 @@ export class LiveAudioPlayer {
     this.state.standbyPreloadError = nextState === 'error' ? (errorMsg || 'Audio load error') : null;
   }
 
+  isStandbyReadyForFadeGo(targetId = this.state.standbyItemId) {
+    if (!targetId) return { ready: false, reason: 'empty', needsAudio: false };
+    const entry = this.store.getFlatItems().find((x) => x.item.id === targetId);
+    if (!entry) return { ready: false, reason: 'missing', needsAudio: false };
+    // Non-audio cues (MC, Break, Changeover) never require audio preload
+    if (entry.item.type !== 'song') {
+      return { ready: true, reason: null, needsAudio: false };
+    }
+    const song = this.store.getSongById(entry.item.songId);
+    if (!song) return { ready: false, reason: 'missing', needsAudio: true };
+
+    const audioStatus = this.getSongAudioStatus(song);
+    const required = Boolean(
+      song.audioFileName ||
+        this.store.project.assets.specs?.some(
+          (spec) => song.specIds?.includes(spec.id) && /backing|bkt|track|click/i.test(spec.name)
+        )
+    );
+    if (!audioStatus.playable) {
+      if (required) return { ready: false, reason: 'missing', needsAudio: true };
+      // Intentional Live Band song without backing track
+      return { ready: true, reason: null, needsAudio: false };
+    }
+
+    const expectedFileKey = `${this._mediaRevision}|${song.id}|${audioStatus.source}|${audioStatus.fileName}`;
+    const deck = this.standbyDeck;
+    const hasEventApi = typeof deck?.audio?.addEventListener === 'function';
+    const hasReadyState = typeof deck?.audio?.readyState === 'number';
+    const mediaReady = !hasEventApi || !hasReadyState || deck.audio.readyState >= 2;
+
+    const genuinelyReady =
+      this.state.standbyItemId === targetId &&
+      this.state.standbyPreloadState === 'ready' &&
+      Boolean(deck && deck.preloadReady) &&
+      deck.preloadedSongId === song.id &&
+      deck.preloadedFileKey === expectedFileKey &&
+      Boolean(deck.objectUrl) &&
+      !deck.audio?.error &&
+      mediaReady;
+
+    if (genuinelyReady) {
+      return { ready: true, reason: null, needsAudio: true };
+    }
+    return {
+      ready: false,
+      reason: this.state.standbyPreloadState === 'error' ? 'preload_error' : 'preload_not_ready',
+      needsAudio: true,
+    };
+  }
+
   retryStandbyPreload() {
     const deck = this.standbyDeck;
     if (deck) {
@@ -1066,6 +1118,8 @@ export class LiveAudioPlayer {
     const token = ++this._preloadToken;
     const deck = this.standbyDeck;
     this._clearDeckPreloadListeners(deck);
+    this._preloadInFlight = false;
+    this._preloadInFlightItemId = null;
     this._setStandbyPreloadState('idle', null);
 
     if (!deck || !deck.audio || !this.state.standbyItemId) {
@@ -1073,8 +1127,9 @@ export class LiveAudioPlayer {
       return;
     }
 
+    const targetStandbyItemId = this.state.standbyItemId;
     const flat = this.store.getFlatItems();
-    const entry = flat.find((x) => x.item.id === this.state.standbyItemId);
+    const entry = flat.find((x) => x.item.id === targetStandbyItemId);
     if (!entry || entry.item.type !== 'song') {
       deck.preloadedSongId = null;
       deck.preloadedFileKey = null;
@@ -1119,16 +1174,20 @@ export class LiveAudioPlayer {
       }
     }
 
+    this._preloadInFlight = true;
+    this._preloadInFlightItemId = targetStandbyItemId;
     this._setStandbyPreloadState('loading', null);
     this.emit('standby');
 
     try {
       const src = await this._resolveAudioSrcForSong(song);
-      if (token !== this._preloadToken || deck !== this.standbyDeck) {
+      if (token !== this._preloadToken || deck !== this.standbyDeck || this.state.standbyItemId !== targetStandbyItemId) {
         if (src?.isObjectUrl) URL.revokeObjectURL(src.url);
         return;
       }
       if (!src) {
+        this._preloadInFlight = false;
+        this._preloadInFlightItemId = null;
         deck.preloadedSongId = null;
         deck.preloadedFileKey = null;
         deck.preloadReady = false;
@@ -1146,11 +1205,14 @@ export class LiveAudioPlayer {
       const isStillCurrent = () =>
         token === this._preloadToken &&
         deck === this.standbyDeck &&
+        this.state.standbyItemId === targetStandbyItemId &&
         deck.preloadedFileKey === fileKey;
 
       const markReady = () => {
         if (!isStillCurrent()) return;
         this._clearDeckPreloadListeners(deck);
+        this._preloadInFlight = false;
+        this._preloadInFlightItemId = null;
         deck.preloadReady = true;
         this._setStandbyPreloadState('ready', null);
         this.emit('standby');
@@ -1159,6 +1221,8 @@ export class LiveAudioPlayer {
       const markError = (msg) => {
         if (!isStillCurrent()) return;
         this._clearDeckPreloadListeners(deck);
+        this._preloadInFlight = false;
+        this._preloadInFlightItemId = null;
         this._revokeDeckUrl(deck);
         deck.preloadedSongId = null;
         deck.preloadedFileKey = null;
@@ -1181,6 +1245,7 @@ export class LiveAudioPlayer {
             markError(`โหลดไฟล์เสียงไม่ทันเวลา: ${song.title}`);
           }
         }, 12000);
+        if (typeof timeoutId?.unref === 'function') timeoutId.unref();
 
         deck.audio.addEventListener('canplay', onCanPlay);
         deck.audio.addEventListener('canplaythrough', onCanPlay);
@@ -1209,6 +1274,8 @@ export class LiveAudioPlayer {
     } catch (err) {
       if (token !== this._preloadToken) return;
       this._clearDeckPreloadListeners(deck);
+      this._preloadInFlight = false;
+      this._preloadInFlightItemId = null;
       this._revokeDeckUrl(deck);
       deck.preloadedSongId = null;
       deck.preloadedFileKey = null;
@@ -1315,11 +1382,23 @@ export class LiveAudioPlayer {
     if (!targetId) return { ok: false, reason: 'empty' };
     if (!this._checkCue(targetId)) return { ok: false, reason: 'missing' };
 
-    // Safety: If target cue had a preload error, keep the currently playing song intact!
-    if (this.state.standbyPreloadState === 'error') {
-      this.state.error = this.state.standbyPreloadError || 'ไฟล์เสียงเพลงถัดไปไม่พร้อมเล่น';
+    // Safety (P0-01 v2.1.5): For cues that play audio, NEVER start fading the active song
+    // unless the target standby deck is genuinely READY for the exact song, source, and revision.
+    const readiness = this.isStandbyReadyForFadeGo(targetId);
+    if (!readiness.ready) {
+      if (readiness.needsAudio && this.state.standbyPreloadState !== 'loading') {
+        // Kick off silent background reload/retry without auto-playing afterwards
+        this._preloadStandby();
+      }
+      this.state.error =
+        readiness.reason === 'preload_error'
+          ? this.state.standbyPreloadError || 'ไฟล์เสียงเพลงถัดไปไม่พร้อมเล่น'
+          : 'เพลงถัดไปยังไม่พร้อม (กำลังโหลด) — กรุณารอสถานะ PRELOADED แล้วกดใหม่อีกครั้ง';
       this.emit('structural');
-      return { ok: false, reason: 'preload_error' };
+      return {
+        ok: false,
+        reason: readiness.reason === 'preload_error' ? 'preload_error' : 'preload_not_ready',
+      };
     }
 
     // Lock target cue for the entire Fade & GO transition
@@ -1597,7 +1676,7 @@ export class LiveAudioPlayer {
 
   stop() {
     this._generation++;
-    ++this._preloadToken;
+    const prevStandbyId = this.state.standbyItemId;
     const interrupted = this.state.status === 'loading' && this.state.activeItemId;
     const lockedTarget = this.state.fadeTargetItemId;
     this._fadeAndGoInFlight = false;
@@ -1611,15 +1690,87 @@ export class LiveAudioPlayer {
       this._queueEnded = false;
       this.state.standbyItemId = lockedTarget;
     }
+    this._reconcileStandbyPreloadAfterStop(prevStandbyId);
     this._updateMediaSessionState('none');
     this.emit('structural');
+  }
+
+  _reconcileStandbyPreloadAfterStop(prevStandbyId) {
+    const nextStandbyId = this.state.standbyItemId;
+    const standbyDeck = this.standbyDeck;
+
+    // No standby cue (e.g., after final cue) -> cancel any stale preload and reset to IDLE
+    if (!nextStandbyId) {
+      ++this._preloadToken;
+      this._preloadInFlight = false;
+      this._preloadInFlightItemId = null;
+      if (standbyDeck) {
+        this._clearDeckPreloadListeners(standbyDeck);
+        this._revokeDeckUrl(standbyDeck);
+        standbyDeck.preloadedSongId = null;
+        standbyDeck.preloadedFileKey = null;
+        standbyDeck.preloadReady = false;
+      }
+      this._setStandbyPreloadState('idle', null);
+      return;
+    }
+
+    // If a valid preload for this exact standby cue is genuinely in-flight, keep it running silently
+    if (
+      this.state.standbyPreloadState === 'loading' &&
+      this._preloadInFlight &&
+      this._preloadInFlightItemId === nextStandbyId
+    ) {
+      return;
+    }
+
+    const readiness = this.isStandbyReadyForFadeGo(nextStandbyId);
+    // Non-audio cue (MC/Break/Live Band without audio) -> ensure clean IDLE
+    if (!readiness.needsAudio) {
+      ++this._preloadToken;
+      this._preloadInFlight = false;
+      this._preloadInFlightItemId = null;
+      if (standbyDeck) {
+        this._clearDeckPreloadListeners(standbyDeck);
+        this._revokeDeckUrl(standbyDeck);
+        standbyDeck.preloadedSongId = null;
+        standbyDeck.preloadedFileKey = null;
+        standbyDeck.preloadReady = false;
+      }
+      this._setStandbyPreloadState('idle', null);
+      return;
+    }
+
+    // Already genuinely READY for this exact standby cue -> preserve READY without redundant reload
+    if (readiness.ready) {
+      return;
+    }
+
+    // Otherwise (stale loading with no active op, changed standby to interrupted/locked target, or idle):
+    // Schedule a clean silent preload on the next microtask so Emergency STOP stays strictly non-blocking
+    if (
+      this.state.standbyPreloadState === 'loading' ||
+      nextStandbyId !== prevStandbyId ||
+      this.state.standbyPreloadState === 'idle'
+    ) {
+      ++this._preloadToken;
+      this._preloadInFlight = false;
+      this._preloadInFlightItemId = null;
+      if (standbyDeck) this._clearDeckPreloadListeners(standbyDeck);
+      this._setStandbyPreloadState('idle', null);
+      const scheduledToken = this._preloadToken;
+      queueMicrotask(() => {
+        if (this._preloadToken === scheduledToken && this.state.standbyItemId === nextStandbyId) {
+          this._preloadStandby();
+        }
+      });
+    }
   }
 
   _stopInternal(resetPosition) {
     this._cancelFade();
     this._stopLiveTimer();
     for (const deck of this.decks) {
-      if (resetPosition) this._clearDeckPreloadListeners(deck);
       if (deck.audio) {
         deck.audio.pause();
         if (resetPosition && deck.index === this.activeDeckIdx) {

@@ -305,7 +305,21 @@
       $('standby-title').innerHTML = standby
         ? `<span class="cue-num">${esc(standby.badge)}</span>${esc(standby.title)}`
         : '— จบรายการ —';
-      $('standby-clock').textContent = standby && standby.clock ? standby.clock : '';
+      const preloadTag =
+        state.standbyPreloadState === 'ready'
+          ? 'PRELOADED'
+          : state.standbyPreloadState === 'loading'
+          ? 'LOADING...'
+          : state.standbyPreloadState === 'error'
+          ? 'ERROR'
+          : '';
+      $('standby-clock').textContent = [standby && standby.clock ? standby.clock : '', preloadTag]
+        .filter(Boolean)
+        .join(' • ');
+      const fadeGoRemoteBtn = document.querySelector('[data-cmd="fade_go"]');
+      if (fadeGoRemoteBtn) {
+        fadeGoRemoteBtn.disabled = !standby || state.status === 'fading' || state.fadeGoReady === false;
+      }
       $('standby-chips').innerHTML = renderChips(standby);
       if (standby && standby.notes) {
         $('standby-notes').textContent = standby.notes;

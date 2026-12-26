@@ -1,6 +1,10 @@
+mod live_server;
+
+use live_server::{LiveServerManager, LiveServerStatus};
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
+use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Serialize)]
@@ -62,7 +66,6 @@ fn scan_audio_folder(folder_path: String) -> Result<Vec<AudioFileEntry>, String>
                 full_path: path.to_string_lossy().to_string(),
             });
         } else if path.is_dir() {
-            // Scan 1-level subfolders (e.g. per-artist backing track folders)
             if let Ok(sub_dir) = fs::read_dir(&path) {
                 for sub_item in sub_dir.flatten() {
                     let sub_path = sub_item.path();
@@ -85,11 +88,44 @@ fn scan_audio_folder(folder_path: String) -> Result<Vec<AudioFileEntry>, String>
     Ok(entries)
 }
 
+#[tauri::command]
+async fn start_live_server(
+    app: tauri::AppHandle,
+    mgr: State<'_, LiveServerManager>,
+    port: Option<u16>,
+) -> Result<LiveServerStatus, String> {
+    mgr.start(app, port.unwrap_or(8787)).await
+}
+
+#[tauri::command]
+fn stop_live_server(mgr: State<'_, LiveServerManager>) -> LiveServerStatus {
+    mgr.stop();
+    mgr.status()
+}
+
+#[tauri::command]
+fn get_live_server_status(mgr: State<'_, LiveServerManager>) -> LiveServerStatus {
+    mgr.status()
+}
+
+#[tauri::command]
+fn broadcast_live_state(mgr: State<'_, LiveServerManager>, state_json: String) {
+    mgr.broadcast(state_json);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(LiveServerManager::new())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![pick_audio_folder, scan_audio_folder])
+        .invoke_handler(tauri::generate_handler![
+            pick_audio_folder,
+            scan_audio_folder,
+            start_live_server,
+            stop_live_server,
+            get_live_server_status,
+            broadcast_live_state
+        ])
         .run(tauri::generate_context!())
         .expect("error while running StageFlow");
 }

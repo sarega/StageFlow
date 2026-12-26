@@ -2,6 +2,20 @@
 
 All notable changes to **StageFlow — Concert Run-of-Show Organizer & Live Cue Player** are documented in this file.
 
+## [2.1.0] - 2026-12-26
+### Added
+- **QLab-Style Show Mode (`js/app.js`, `js/player.js`, `styles.css`)**
+  - Auto-armed QLab keyboard control in Show Mode: `Space` = GO, `Shift+Space` = Fade & GO, `P` = Pause/Resume, `Esc` = Panic (1st press Fade Out, double-press Hard Stop), `↑`/`↓` = Step Standby with smooth auto-scroll
+  - **Show Master Stopwatch (`SHOW TIME`)** tracking real-time elapsed duration of the entire concert (auto-starts on first GO + manual Start/Pause/Reset)
+  - Native app behavior in Show Mode (`user-select: none`, click any row to set Standby, double-click to trigger, automatic button blur to prevent focus hijack)
+- **Local Wi-Fi Live Stage Monitor, QR Code & Wireless PIN Remote (`src-tauri/src/live_server.rs`, `remote.html`)**
+  - Embedded offline Rust HTTP + Server-Sent Events (SSE) server inside `StageFlow.app` with instant offline SVG QR Code generation
+  - Mobile/iPad Stage Display showing live 🟢 ON AIR, 🟡 NEXT/STANDBY, real-time countdown timer, Show Time, per-device Role Filter (`MC`, `Tech`, `By Artist` with ETA countdown)
+  - PIN-protected Wireless Director Remote (`GO`, `Fade & GO`, `Pause/Play`, `Fade Out`, `Stop`, `Step ↑↓`, tap cue to set Standby)
+- **Per-Track Concert Pitch & Intonation Tuning DSP (`js/store.js`, `js/player.js`, `js/app.js`)**
+  - One-click Concert Pitch calibration presets (`442→440 Hz`, `440→442 Hz`, `441↔440 Hz`, `443→440 Hz`, `440→432 Hz`) + custom Source/Target A4 Hz, Semitone Transpose (`-6..+6 st`), Fine Cents (`-50..+50 ct`), and A/B Bypass
+- **Lossless AIFF/AIFF-C Playback (`js/aiffToWav.js`)** & **In-App Floating YouTube Reference Player**
+
 ## [2.0.0] - 2026-12-25
 ### Added
 - **Web Audio Dual-Deck Engine & Live DSP (`js/player.js`, `js/store.js`)**

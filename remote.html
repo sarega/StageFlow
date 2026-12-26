@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>StageFlow — Live Stage Monitor</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --surface: #131a2a;
+      --surface-2: #1b2438;
+      --border: #27334d;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --accent: #6366f1;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Sarabun", "Noto Sans Thai", sans-serif;
+      user-select: none; -webkit-user-select: none;
+    }
+    .app { display: flex; flex-direction: column; min-height: 100dvh; padding-bottom: 18px; }
+    .app.has-remote { padding-bottom: 136px; }
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 10px 14px; background: rgba(11,15,25,0.95);
+      border-bottom: 1px solid var(--border); backdrop-filter: blur(8px);
+    }
+    .brand { min-width: 0; flex: 1; }
+    .brand-title { font-weight: 800; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .brand-sub { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
+    .live-dot.off { background: var(--amber); }
+    .show-clock { font-family: var(--mono); font-weight: 800; color: #38bdf8; font-size: 12.5px; }
+    .btn {
+      border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      padding: 6px 10px; border-radius: 8px; font-weight: 700; font-size: 12px; cursor: pointer;
+    }
+    .btn-remote-on { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .hero-wrap { padding: 12px 14px 6px; display: flex; flex-direction: column; gap: 10px; }
+    .card {
+      border-radius: 14px; padding: 14px; border: 1px solid var(--border); background: var(--surface);
+    }
+    .card.on-air {
+      border-color: var(--green);
+      background: linear-gradient(180deg, rgba(16,185,129,0.16), rgba(19,26,42,0.96));
+    }
+    .card.standby {
+      border-color: var(--amber);
+      background: linear-gradient(180deg, rgba(245,158,11,0.12), rgba(19,26,42,0.96));
+    }
+    .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .badge-lbl { font-size: 11px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
+    .on-air .badge-lbl { color: #34d399; }
+    .standby .badge-lbl { color: #fbbf24; }
+    .countdown {
+      font-family: var(--mono); font-size: 26px; font-weight: 900; color: #38bdf8; letter-spacing: 0.02em;
+    }
+    .countdown.warn { color: #fbbf24; }
+    .countdown.danger { color: #f87171; animation: blink 0.8s infinite alternate; }
+    @keyframes blink { from { opacity: 1; } to { opacity: 0.45; } }
+    .cue-title { font-size: 19px; font-weight: 800; line-height: 1.25; }
+    .standby .cue-title { font-size: 16px; }
+    .cue-num {
+      display: inline-block; font-family: var(--mono); font-size: 13px; font-weight: 800;
+      padding: 2px 7px; border-radius: 6px; margin-right: 6px;
+      background: rgba(99,102,241,0.25); color: #c7d2fe; vertical-align: middle;
+    }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+    .chip {
+      font-size: 11.5px; font-weight: 700; padding: 3px 8px; border-radius: 6px;
+      background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14);
+    }
+    .chip.art { border-color: rgba(236,72,153,0.55); background: rgba(236,72,153,0.18); }
+    .chip.tech { border-color: rgba(56,189,248,0.5); background: rgba(56,189,248,0.14); }
+    .cue-notes {
+      margin-top: 8px; font-size: 13px; line-height: 1.5; color: #e2e8f0;
+      white-space: pre-wrap; background: rgba(0,0,0,0.24); padding: 8px 10px; border-radius: 8px;
+    }
+    .filters {
+      display: flex; align-items: center; gap: 6px; padding: 8px 14px; overflow-x: auto;
+    }
+    .pill {
+      border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; cursor: pointer;
+    }
+    .pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .artist-sel {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 999px; padding: 5px 10px; font-size: 12px; font-weight: 600;
+    }
+    .artist-eta {
+      margin: 0 14px 8px; padding: 8px 12px; border-radius: 10px;
+      background: rgba(99,102,241,0.16); border: 1px solid rgba(99,102,241,0.45);
+      font-size: 12.5px; font-weight: 700; color: #c7d2fe;
+    }
+    .list { padding: 4px 14px; display: flex; flex-direction: column; gap: 6px; }
+    .sec-hdr {
+      font-size: 11.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em;
+      color: var(--muted); padding: 10px 4px 4px; border-bottom: 1px solid var(--border);
+    }
+    .row {
+      display: flex; gap: 10px; padding: 10px 12px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--surface);
+    }
+    .row.is-on-air { border-color: var(--green); background: rgba(16,185,129,0.16); }
+    .row.is-standby { border-color: var(--amber); background: rgba(245,158,11,0.13); }
+    .row.is-mc { border-left: 4px solid var(--amber); }
+    .row-no { font-family: var(--mono); font-weight: 800; font-size: 12px; color: #a5b4fc; min-width: 34px; }
+    .row-main { flex: 1; min-width: 0; }
+    .row-title { font-weight: 700; font-size: 14px; }
+    .row-meta { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+    .remote-dock {
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 40;
+      background: rgba(11,15,25,0.97); border-top: 2px solid var(--accent);
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .remote-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    .remote-row.main { grid-template-columns: 1fr 1fr 2fr; }
+    .rbtn {
+      border: 1px solid rgba(255,255,255,0.18); background: #1e293b; color: #fff;
+      padding: 12px 8px; border-radius: 10px; font-weight: 800; font-size: 14px; cursor: pointer;
+    }
+    .rbtn:active { transform: scale(0.97); }
+    .rbtn.go { background: #059669; border-color: #10b981; font-size: 16px; }
+    .rbtn.fade { background: #b45309; border-color: #f59e0b; }
+    .rbtn.stop { background: #991b1b; border-color: #ef4444; }
+    .pin-modal {
+      position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,0.72);
+      display: flex; align-items: center; justify-content: center; padding: 18px;
+    }
+    .pin-box {
+      width: 100%; max-width: 320px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 16px; padding: 20px; text-align: center;
+    }
+    .pin-input {
+      width: 100%; text-align: center; font-family: var(--mono); font-size: 28px; letter-spacing: 0.35em;
+      padding: 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      margin: 12px 0;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-title" id="proj-title">StageFlow Live Monitor</div>
+        <div class="brand-sub">
+          <span class="live-dot off" id="conn-dot"></span>
+          <span id="conn-text">Connecting...</span>
+          <span>•</span>
+          <span class="show-clock" id="show-clock">00:00:00</span>
+        </div>
+      </div>
+      <button class="btn" id="btn-remote-toggle">🎛 Remote</button>
+    </header>
+
+    <section class="hero-wrap">
+      <div class="card on-air" id="on-air-card">
+        <div class="card-hdr">
+          <span class="badge-lbl" id="on-air-status">🟢 ON AIR</span>
+          <span class="countdown" id="on-air-timer">--:--</span>
+        </div>
+        <div class="cue-title" id="on-air-title">รอเริ่มคิวโชว์...</div>
+        <div class="chips" id="on-air-chips"></div>
+        <div class="cue-notes hidden" id="on-air-notes"></div>
+      </div>
+
+      <div class="card standby" id="standby-card">
+        <div class="card-hdr">
+          <span class="badge-lbl">🟡 NEXT / STANDBY</span>
+          <span style="font-size:11.5px;color:#cbd5e1;" id="standby-clock"></span>
+        </div>
+        <div class="cue-title" id="standby-title">—</div>
+        <div class="chips" id="standby-chips"></div>
+        <div class="cue-notes hidden" id="standby-notes"></div>
+      </div>
+    </section>
+
+    <div class="filters">
+      <button class="pill active" data-filter="all">ทั้งหมด</button>
+      <button class="pill" data-filter="mc">🎤 MC</button>
+      <button class="pill" data-filter="tech">⚙️ เทคนิค</button>
+      <select class="artist-sel" id="artist-sel"><option value="all">👤 ทุกศิลปิน</option></select>
+    </div>
+
+    <div class="artist-eta hidden" id="artist-eta"></div>
+    <div class="list" id="cue-list"></div>
+
+    <div class="remote-dock hidden" id="remote-dock">
+      <div class="remote-row main">
+        <button class="rbtn" data-cmd="step_up">↑ ขึ้น</button>
+        <button class="rbtn" data-cmd="step_down">↓ ลง</button>
+        <button class="rbtn go" data-cmd="go">▶ GO คิวถัดไป</button>
+      </div>
+      <div class="remote-row">
+        <button class="rbtn fade" data-cmd="fade_go">Fade & GO</button>
+        <button class="rbtn" data-cmd="toggle_play">⏯ พัก/เล่น</button>
+        <button class="rbtn fade" data-cmd="fade_out">🔉 Fade</button>
+        <button class="rbtn stop" data-cmd="stop">⏹ หยุด</button>
+      </div>
+    </div>
+
+    <div class="pin-modal hidden" id="pin-modal">
+      <div class="pin-box">
+        <h3 style="margin:0 0 6px;">🎛 โหมด Director Remote</h3>
+        <div style="font-size:12.5px;color:var(--muted);">กรอกรหัส PIN 4 หลักจากหน้าจอ MacBook</div>
+        <input type="password" inputmode="numeric" maxlength="4" class="pin-input" id="pin-input" placeholder="••••" />
+        <div id="pin-err" style="color:#f87171;font-size:12px;min-height:18px;margin-bottom:8px;"></div>
+        <div style="display:flex;gap:8px;justify-content:center;">
+          <button class="btn" id="pin-cancel">ยกเลิก</button>
+          <button class="btn btn-remote-on" id="pin-submit">ปลดล็อก Remote</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let state = null;
+    let stateReceivedAtMs = Date.now();
+    let roleFilter = 'all';
+    let artistFilter = 'all';
+    let remotePin = sessionStorage.getItem('sf_remote_pin') || '';
+    let remoteUnlocked = Boolean(remotePin);
+
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+    function fmtMMSS(sec) {
+      if (sec == null || !isFinite(sec)) return '--:--';
+      const s = Math.max(0, Math.floor(sec));
+      return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+    }
+    function fmtHHMMSS(sec) {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0') + ':' + String(r).padStart(2,'0');
+    }
+
+    function updateRemoteUI() {
+      $('remote-dock').classList.toggle('hidden', !remoteUnlocked);
+      $('app').classList.toggle('has-remote', remoteUnlocked);
+      $('btn-remote-toggle').classList.toggle('btn-remote-on', remoteUnlocked);
+      $('btn-remote-toggle').textContent = remoteUnlocked ? '🎛 Remote ON' : '🎛 Remote';
+    }
+
+    function renderChips(cue) {
+      if (!cue) return '';
+      const out = [];
+      (cue.artists || []).forEach(a => out.push(`<span class="chip art">🎤 ${esc(a)}</span>`));
+      (cue.musicians || []).forEach(m => out.push(`<span class="chip">🎸 ${esc(m)}</span>`));
+      (cue.specs || []).forEach(s => out.push(`<span class="chip tech">⚙️ ${esc(s)}</span>`));
+      return out.join('');
+    }
+
+    function renderAll() {
+      if (!state) return;
+      $('proj-title').textContent = state.projectTitle || 'StageFlow Live Monitor';
+
+      // Populate artists dropdown
+      const sel = $('artist-sel');
+      const curVal = artistFilter;
+      const artists = state.artists || [];
+      sel.innerHTML = '<option value="all">👤 ทุกศิลปิน</option>' +
+        artists.map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join('');
+      sel.value = artists.includes(curVal) ? curVal : 'all';
+      artistFilter = sel.value;
+
+      const cues = state.cues || [];
+      const active = cues.find(c => c.id === state.activeItemId) || null;
+      const standby = cues.find(c => c.id === state.standbyItemId) || null;
+
+      // ON AIR card
+      $('on-air-status').textContent = active
+        ? `🟢 ON AIR • ${(state.status || '').toUpperCase()}`
+        : '🟢 ON AIR';
+      $('on-air-title').innerHTML = active
+        ? `<span class="cue-num">${esc(active.badge)}</span>${esc(active.title)}`
+        : 'รอเริ่มคิวโชว์...';
+      $('on-air-chips').innerHTML = renderChips(active);
+      if (active && active.notes) {
+        $('on-air-notes').textContent = active.notes;
+        $('on-air-notes').classList.remove('hidden');
+      } else {
+        $('on-air-notes').classList.add('hidden');
+      }
+
+      // STANDBY card
+      $('standby-title').innerHTML = standby
+        ? `<span class="cue-num">${esc(standby.badge)}</span>${esc(standby.title)}`
+        : '— จบรายการ —';
+      $('standby-clock').textContent = standby && standby.clock ? standby.clock : '';
+      $('standby-chips').innerHTML = renderChips(standby);
+      if (standby && standby.notes) {
+        $('standby-notes').textContent = standby.notes;
+        $('standby-notes').classList.remove('hidden');
+      } else {
+        $('standby-notes').classList.add('hidden');
+      }
+
+      // Artist ETA banner
+      const etaEl = $('artist-eta');
+      if (artistFilter !== 'all') {
+        const curIdx = active ? cues.findIndex(c => c.id === active.id) : -1;
+        const nextArtIdx = cues.findIndex((c, idx) => idx > curIdx && (c.artists || []).includes(artistFilter));
+        if (nextArtIdx >= 0) {
+          const diff = nextArtIdx - Math.max(0, curIdx);
+          etaEl.textContent = `🎤 ${artistFilter}: คิวถัดไปของคุณคือ ${cues[nextArtIdx].badge} "${cues[nextArtIdx].title}" (อีก ${diff} คิว)`;
+          etaEl.classList.remove('hidden');
+        } else {
+          etaEl.textContent = `🎤 ${artistFilter}: ไม่มีคิวถัดไปเหลืออยู่แล้ว`;
+          etaEl.classList.remove('hidden');
+        }
+      } else {
+        etaEl.classList.add('hidden');
+      }
+
+      // Cue List
+      let lastSec = '';
+      const html = [];
+      for (const c of cues) {
+        if (roleFilter === 'mc' && c.type !== 'mc' && c.type !== 'break') continue;
+        if (artistFilter !== 'all' && !(c.artists || []).includes(artistFilter)) continue;
+
+        if (c.sectionTitle !== lastSec) {
+          lastSec = c.sectionTitle;
+          html.push(`<div class="sec-hdr">${esc(c.sectionTitle)}</div>`);
+        }
+        const cls = [
+          'row',
+          c.id === state.activeItemId && state.status !== 'idle' ? 'is-on-air' : '',
+          c.id === state.standbyItemId ? 'is-standby' : '',
+          c.type === 'mc' ? 'is-mc' : '',
+        ].filter(Boolean).join(' ');
+
+        const metaParts = [];
+        if (c.clock) metaParts.push(c.clock);
+        if (c.artists && c.artists.length) metaParts.push('🎤 ' + c.artists.join(' + '));
+        if (roleFilter === 'tech' && c.specs && c.specs.length) metaParts.push('⚙️ ' + c.specs.join(', '));
+        if (c.type === 'mc' && c.notes) metaParts.push(c.notes.split('\n')[0]);
+
+        html.push(`
+          <div class="${cls}" data-cue-id="${esc(c.id)}">
+            <div class="row-no">${esc(c.badge)}</div>
+            <div class="row-main">
+              <div class="row-title">${esc(c.title)}</div>
+              ${metaParts.length ? `<div class="row-meta">${esc(metaParts.join(' • '))}</div>` : ''}
+            </div>
+          </div>
+        `);
+      }
+      $('cue-list').innerHTML = html.join('');
+      updateTimers();
+    }
+
+    function updateTimers() {
+      if (!state) return;
+      const dtSec = (Date.now() - stateReceivedAtMs) / 1000;
+      const showSec = (state.showElapsedSec || 0) + (state.showClockRunning ? dtSec : 0);
+      $('show-clock').textContent = fmtHHMMSS(showSec);
+
+      const timerEl = $('on-air-timer');
+      const running = state.status === 'playing' || state.status === 'live_cue' || state.status === 'fading';
+      const cur = (state.currentTime || 0) + (running ? dtSec : 0);
+      const dur = state.duration || 0;
+
+      timerEl.classList.remove('warn', 'danger');
+      if (state.activeItemId && dur > 0) {
+        const rem = Math.max(0, dur - cur);
+        timerEl.textContent = '-' + fmtMMSS(rem);
+        if (running && rem <= 10) timerEl.classList.add('danger');
+        else if (running && rem <= 30) timerEl.classList.add('warn');
+      } else if (state.activeItemId) {
+        timerEl.textContent = fmtMMSS(cur);
+      } else {
+        timerEl.textContent = '--:--';
+      }
+    }
+
+    async function sendCommand(action, itemId = null) {
+      if (!remoteUnlocked || !remotePin) return;
+      try {
+        const res = await fetch('/api/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: remotePin, action, itemId }),
+        });
+        if (res.status === 403) {
+          remoteUnlocked = false;
+          remotePin = '';
+          sessionStorage.removeItem('sf_remote_pin');
+          updateRemoteUI();
+        }
+      } catch {}
+    }
+
+    // Events
+    document.querySelectorAll('.pill[data-filter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        roleFilter = btn.dataset.filter;
+        document.querySelectorAll('.pill[data-filter]').forEach(b => b.classList.toggle('active', b === btn));
+        renderAll();
+      });
+    });
+
+    $('artist-sel').addEventListener('change', (e) => {
+      artistFilter = e.target.value;
+      renderAll();
+    });
+
+    $('cue-list').addEventListener('click', (e) => {
+      if (!remoteUnlocked) return;
+      const row = e.target.closest('[data-cue-id]');
+      if (row) sendCommand('set_standby', row.dataset.cueId);
+    });
+
+    document.querySelectorAll('[data-cmd]').forEach(btn => {
+      btn.addEventListener('click', () => sendCommand(btn.dataset.cmd));
+    });
+
+    $('btn-remote-toggle').addEventListener('click', () => {
+      if (remoteUnlocked) {
+        remoteUnlocked = false;
+        remotePin = '';
+        sessionStorage.removeItem('sf_remote_pin');
+        updateRemoteUI();
+      } else {
+        $('pin-err').textContent = '';
+        $('pin-input').value = '';
+        $('pin-modal').classList.remove('hidden');
+        setTimeout(() => $('pin-input').focus(), 50);
+      }
+    });
+
+    $('pin-cancel').addEventListener('click', () => $('pin-modal').classList.add('hidden'));
+    $('pin-submit').addEventListener('click', async () => {
+      const pin = $('pin-input').value.trim();
+      try {
+        const res = await fetch('/api/verify-pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin }),
+        });
+        if (res.ok) {
+          remotePin = pin;
+          remoteUnlocked = true;
+          sessionStorage.setItem('sf_remote_pin', pin);
+          $('pin-modal').classList.add('hidden');
+          updateRemoteUI();
+        } else {
+          $('pin-err').textContent = 'รหัส PIN ไม่ถูกต้อง';
+        }
+      } catch {
+        $('pin-err').textContent = 'เชื่อมต่อไม่ได้';
+      }
+    });
+
+    function connectSSE() {
+      const es = new EventSource('/api/events');
+      es.onopen = () => {
+        $('conn-dot').classList.remove('off');
+        $('conn-text').textContent = 'LIVE';
+      };
+      es.onmessage = (ev) => {
+        try {
+          state = JSON.parse(ev.data);
+          stateReceivedAtMs = Date.now();
+          renderAll();
+        } catch {}
+      };
+      es.onerror = () => {
+        $('conn-dot').classList.add('off');
+        $('conn-text').textContent = 'Reconnecting...';
+      };
+    }
+
+    updateRemoteUI();
+    fetch('/api/state').then(r => r.json()).then(d => {
+      state = d;
+      stateReceivedAtMs = Date.now();
+      renderAll();
+    }).catch(() => {});
+    connectSSE();
+    setInterval(updateTimers, 250);
+  </script>
+</body>
+</html>

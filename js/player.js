@@ -188,8 +188,14 @@ export class LiveAudioPlayer {
       fadeDurationSec: 3,     // 2 | 3 | 5
       safeGoLock: true,       // Prevent accidental cut when audio is actively playing
       error: null,
-      spacebarArmed: false,   // Safety: Keyboard shortcuts off unless armed
+      spacebarArmed: false,   // Keyboard shortcuts (auto-armed in Show Mode)
+      showClockRunning: false,
+      showElapsedSec: 0,
     };
+
+    this._showClockTimer = null;
+    this._showClockStartMs = 0;
+    this._showClockOffsetSec = 0;
 
     this._fadeTimer = null;
     this._fadeRaf = null;
@@ -1484,6 +1490,44 @@ export class LiveAudioPlayer {
       clearInterval(this._liveTimer);
       this._liveTimer = null;
     }
+  }
+
+  // ---- Show Master Stopwatch (Real-time elapsed duration of the entire concert) ----
+
+  startShowClock() {
+    if (this.state.showClockRunning) return;
+    this.state.showClockRunning = true;
+    this._showClockOffsetSec = this.state.showElapsedSec || 0;
+    this._showClockStartMs = Date.now();
+    clearInterval(this._showClockTimer);
+    this._showClockTimer = setInterval(() => {
+      this.state.showElapsedSec = this._showClockOffsetSec + (Date.now() - this._showClockStartMs) / 1000;
+      this.emit('tick');
+    }, 500);
+    this.emit('structural');
+  }
+
+  pauseShowClock() {
+    if (!this.state.showClockRunning) return;
+    this.state.showElapsedSec = this._showClockOffsetSec + (Date.now() - this._showClockStartMs) / 1000;
+    this.state.showClockRunning = false;
+    clearInterval(this._showClockTimer);
+    this._showClockTimer = null;
+    this.emit('structural');
+  }
+
+  toggleShowClock() {
+    if (this.state.showClockRunning) this.pauseShowClock();
+    else this.startShowClock();
+  }
+
+  resetShowClock() {
+    this.state.showClockRunning = false;
+    this.state.showElapsedSec = 0;
+    this._showClockOffsetSec = 0;
+    clearInterval(this._showClockTimer);
+    this._showClockTimer = null;
+    this.emit('structural');
   }
 
   _revokeDeckUrl(deck) {

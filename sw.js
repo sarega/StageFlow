@@ -1,4 +1,4 @@
-const CACHE_NAME = 'stageflow-v2.0.3-cache';
+const CACHE_NAME = 'stageflow-v2.1.0-cache';
 const APP_SHELL = [
   './',
   './index.html',

@@ -3520,6 +3520,161 @@ button {
   }
 }
 
+/* ---- Native App Feel in Show Mode (No accidental text selection!) ---- */
+.app-shell.is-show-mode {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.app-shell.is-show-mode .cue-row {
+  cursor: pointer;
+}
+
+.app-shell.is-show-mode .cue-row input[readonly],
+.app-shell.is-show-mode .cue-row textarea[readonly],
+.app-shell.is-show-mode .section-row input[readonly] {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---- Show Master Stopwatch & Live QR Modal ---- */
+.show-stopwatch-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.show-stopwatch-lbl {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #94a3b8;
+  text-transform: uppercase;
+}
+
+.show-stopwatch-val {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 800;
+  color: #34d399;
+}
+
+.clock-mini-btn {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.clock-mini-btn:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.btn-mini-eq.live-on {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: #10b981;
+  color: #059669;
+}
+
+[data-theme="dark"] .btn-mini-eq.live-on {
+  color: #34d399;
+}
+
+.live-qr-box {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  flex-wrap: wrap;
+}
+
+.live-qr-svg {
+  background: #fff;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid #e2e8f0;
+  flex-shrink: 0;
+}
+
+.live-qr-svg svg {
+  display: block;
+  width: 180px;
+  height: 180px;
+}
+
+.live-qr-details {
+  flex: 1;
+  min-width: 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.live-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 800;
+  font-size: 12.5px;
+  color: #059669;
+}
+
+[data-theme="dark"] .live-status-pill {
+  color: #34d399;
+}
+
+.live-hint {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.live-url-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-url-code {
+  flex: 1;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  overflow-x: auto;
+}
+
+.live-pin-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  font-size: 12px;
+}
+
+.live-pin-code {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 900;
+  letter-spacing: 0.18em;
+  color: var(--accent);
+}
+
 /* ---- Pitch & Concert Tuning Panel (inside DSP Modal) ---- */
 .tune-panel {
   padding: 10px 12px;

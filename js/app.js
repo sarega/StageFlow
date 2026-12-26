@@ -32,6 +32,7 @@ import {
 } from './export.js';
 import {
   LiveAudioPlayer,
+  isTauriRuntime,
   isFolderPickerSupported,
   isOutputDeviceSelectionSupported,
   formatPlayerTime,
@@ -57,6 +58,177 @@ let vuRafId = null;
 
 // Active EQ modal songId (so live updates stay synced)
 let openEqSongId = null;
+
+// Double-Esc Panic tracker & Live Wi-Fi Monitor server state
+let lastPanicEscMs = 0;
+let liveServer = { running: false, url: '', ip: '', port: 0, pin: '', qr_svg: '', clients: 0 };
+let lastStandbyItemId = null;
+
+function formatHHMMSS(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+}
+
+function buildLiveBroadcastPayload() {
+  const { project } = store;
+  const computed = store.getComputedView();
+  const artistMap = new Map((project.assets.artists || []).map((a) => [a.id, a.name]));
+  const musicianMap = new Map((project.assets.musicians || []).map((m) => [m.id, m.name]));
+  const specMap = new Map((project.assets.specs || []).map((s) => [s.id, s.name]));
+  const secMap = new Map((project.sections || []).map((s) => [s.id, s.title]));
+
+  const cues = computed.flatItems.map((entry) => {
+    const { item, songNumber, startOffsetSec } = entry;
+    const clock = addSecondsToClock(project.meta.startTime, startOffsetSec);
+    if (item.type === 'song') {
+      const song = store.getSongById(item.songId);
+      return {
+        id: item.id,
+        type: 'song',
+        badge: `#${songNumber}`,
+        sectionTitle: secMap.get(entry.sectionId) || '',
+        title: song?.title || 'Untitled',
+        artists: (song?.artistIds || []).map((id) => artistMap.get(id)).filter(Boolean),
+        musicians: (song?.musicianIds || []).map((id) => musicianMap.get(id)).filter(Boolean),
+        specs: (song?.specIds || []).map((id) => specMap.get(id)).filter(Boolean),
+        notes: song?.notes || '',
+        clock,
+      };
+    }
+    return {
+      id: item.id,
+      type: item.type,
+      badge: item.type === 'mc' ? 'MC' : 'BRK',
+      sectionTitle: secMap.get(entry.sectionId) || '',
+      title: item.title || (item.type === 'mc' ? 'MC' : 'Break'),
+      artists: [],
+      musicians: [],
+      specs: [],
+      notes: item.notes || '',
+      clock,
+    };
+  });
+
+  return JSON.stringify({
+    projectTitle: project.meta.title,
+    artists: (project.assets.artists || []).map((a) => a.name),
+    activeItemId: player.state.activeItemId,
+    standbyItemId: player.state.standbyItemId,
+    status: player.state.status,
+    currentTime: player.state.currentTime,
+    duration: player.state.duration,
+    showClockRunning: player.state.showClockRunning,
+    showElapsedSec: player.state.showElapsedSec,
+    cues,
+  });
+}
+
+function broadcastLiveState() {
+  if (!liveServer.running || !isTauriRuntime()) return;
+  try {
+    window.__TAURI__.core.invoke('broadcast_live_state', {
+      stateJson: buildLiveBroadcastPayload(),
+    });
+  } catch {
+    // ignore
+  }
+}
+
+async function openLiveMonitorModal() {
+  const t = createTranslator(store.ui.lang);
+  if (isTauriRuntime()) {
+    try {
+      liveServer = await window.__TAURI__.core.invoke('get_live_server_status');
+    } catch {
+      // ignore
+    }
+  }
+
+  elModalRoot.innerHTML = `
+    <div class="modal-backdrop">
+      <div class="modal-card" style="max-width:520px;">
+        <div class="modal-header">
+          <h3 class="modal-title">${icon('radio', 17)} ${esc(t('liveMonitorTitle'))}</h3>
+          <button type="button" class="btn btn-sm btn-ghost" data-modal-close-btn>✕</button>
+        </div>
+        <p class="modal-desc">${esc(t('liveMonitorDesc'))}</p>
+
+        ${
+          !isTauriRuntime()
+            ? `<div class="sidebar-tip">ℹ️ ${esc(t('liveTauriOnlyHint'))}</div>`
+            : liveServer.running
+            ? `<div class="live-qr-box">
+                 <div class="live-qr-svg">${liveServer.qr_svg}</div>
+                 <div class="live-qr-details">
+                   <div class="live-status-pill">🟢 LIVE • ${esc(t('liveClientsCount', { n: liveServer.clients }))}</div>
+                   <div class="live-hint">${esc(t('liveScanHint'))}</div>
+                   <div class="live-url-row">
+                     <code class="live-url-code">${esc(liveServer.url)}</code>
+                     <button type="button" class="btn btn-sm" id="live-copy-url">Copy</button>
+                   </div>
+                   <div class="live-pin-box">
+                     <span>${esc(t('livePinLabel'))}</span>
+                     <strong class="live-pin-code">${esc(liveServer.pin)}</strong>
+                   </div>
+                   <button type="button" class="btn btn-danger" id="live-stop-btn" style="margin-top:6px;">${esc(t('liveStopBtn'))}</button>
+                 </div>
+               </div>`
+            : `<div style="display:flex;justify-content:center;padding:14px 0;">
+                 <button type="button" class="btn btn-primary" id="live-start-btn" style="padding:10px 18px;font-size:14px;">
+                   ${icon('radio', 15)} ${esc(t('liveStartBtn'))}
+                 </button>
+               </div>`
+        }
+
+        <div class="modal-footer">
+          <button type="button" class="btn" data-modal-close-btn>${esc(t('close'))}</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const startBtn = document.getElementById('live-start-btn');
+  if (startBtn) {
+    startBtn.addEventListener('click', async () => {
+      try {
+        liveServer = await window.__TAURI__.core.invoke('start_live_server', { port: 8787 });
+        broadcastLiveState();
+        render(store, new Set(['canvas']));
+        openLiveMonitorModal();
+      } catch (err) {
+        showToast(String(err || 'Failed to start server'));
+      }
+    });
+  }
+
+  const stopBtn = document.getElementById('live-stop-btn');
+  if (stopBtn) {
+    stopBtn.addEventListener('click', async () => {
+      try {
+        liveServer = await window.__TAURI__.core.invoke('stop_live_server');
+        render(store, new Set(['canvas']));
+        openLiveMonitorModal();
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  const copyBtn = document.getElementById('live-copy-url');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(liveServer.url);
+        showToast(t('copiedSuccess'));
+      } catch {
+        // ignore
+      }
+    });
+  }
+}
 
 // DOM refs
 const elAppShell = document.getElementById('app');
@@ -746,17 +918,28 @@ function renderCanvas(t, computed) {
       <div class="show-console-banner" id="show-console-banner">
         <div class="show-clock-box">
           <div class="show-clock-time" id="live-wall-clock">${esc(nowClockStr)}</div>
+          <div class="show-stopwatch-row">
+            <span class="show-stopwatch-lbl">${esc(t('showStopwatchLabel'))}</span>
+            <strong class="show-stopwatch-val" id="live-show-stopwatch">${esc(formatHHMMSS(player.state.showElapsedSec))}</strong>
+            <button type="button" class="clock-mini-btn" data-action="toggle-show-clock" title="${esc(player.state.showClockRunning ? t('showClockPause') : t('showClockStart'))}">${player.state.showClockRunning ? '⏸' : '▶'}</button>
+            <button type="button" class="clock-mini-btn" data-action="reset-show-clock" title="${esc(t('showClockReset'))}">↺</button>
+          </div>
           <div class="show-clock-sub" id="live-schedule-variance">${varianceHtml || esc(t('showBannerLocked').split('(')[0].trim())}</div>
         </div>
 
         <div class="show-cue-box on-air">
           <div class="show-cue-label-row">
             <span class="show-cue-label">● ${esc(t('onAirLabel'))}</span>
-            ${
-              player.state.activeSongId
-                ? `<button type="button" class="btn-mini-eq" data-action="open-eq" data-song-id="${esc(player.state.activeSongId)}">${icon('sliders', 12)} EQ</button>`
-                : ''
-            }
+            <div style="display:flex;align-items:center;gap:5px;">
+              <button type="button" class="btn-mini-eq ${liveServer.running ? 'live-on' : ''}" data-action="open-live-monitor" title="${esc(t('liveMonitorTitle'))}">
+                ${icon('radio', 12)} ${esc(t('liveMonitorBtn'))}${liveServer.running ? ` • ${liveServer.clients}` : ''}
+              </button>
+              ${
+                player.state.activeSongId
+                  ? `<button type="button" class="btn-mini-eq" data-action="open-eq" data-song-id="${esc(player.state.activeSongId)}">${icon('sliders', 12)} EQ</button>`
+                  : ''
+              }
+            </div>
           </div>
           <div class="show-cue-title">${activeSummary ? `${esc(activeSummary.badge)} ${esc(activeSummary.title)}` : esc(t('noActiveCue'))}</div>
           <div class="show-cue-meta">${activeSummary ? esc(activeSummary.meta || t('liveCueBadge')) : ''}</div>
@@ -3292,6 +3475,7 @@ document.addEventListener('click', async (e) => {
       break;
     case 'set-mode': {
       const nextMode = btn.dataset.mode === 'show' ? 'show' : 'edit';
+      elAppShell.classList.toggle('is-show-mode', nextMode === 'show');
       store.setUI({
         mode: nextMode,
         openAssignItemId: null,
@@ -3300,9 +3484,23 @@ document.addEventListener('click', async (e) => {
         openTopMenu: null,
         playerCollapsed: null,
       });
+      player.setSpacebarArmed(nextMode === 'show');
       player.setWakeLock(nextMode === 'show' || player.isActivelyPlaying());
+      if (btn.blur) btn.blur();
       break;
     }
+    case 'toggle-show-clock':
+      player.toggleShowClock();
+      if (btn.blur) btn.blur();
+      break;
+    case 'reset-show-clock':
+      player.resetShowClock();
+      if (btn.blur) btn.blur();
+      break;
+    case 'open-live-monitor':
+      openLiveMonitorModal();
+      if (btn.blur) btn.blur();
+      break;
     case 'toggle-player-collapse': {
       const currentlyMini =
         store.ui.playerCollapsed === null ? store.ui.mode !== 'show' : Boolean(store.ui.playerCollapsed);
@@ -3335,14 +3533,22 @@ document.addEventListener('click', async (e) => {
       player.setStandby(btn.dataset.itemId);
       break;
     case 'player-go': {
+      if (store.ui.mode === 'show' && !player.state.showClockRunning) {
+        player.startShowClock();
+      }
       const res = await player.goStandby();
       if (!res.ok && res.reason === 'playing_locked') {
         showToast(t('safeGoBlockedToast'));
       }
+      if (btn.blur) btn.blur();
       break;
     }
     case 'player-fade-go':
+      if (store.ui.mode === 'show' && !player.state.showClockRunning) {
+        player.startShowClock();
+      }
       await player.fadeAndGo(player.state.fadeDurationSec);
+      if (btn.blur) btn.blur();
       break;
     case 'player-toggle':
       player.togglePlayPause();
@@ -3680,35 +3886,107 @@ elSingleAudioInput.addEventListener('change', async (e) => {
   showToast(t('toastAudioAttached', { name: file.name }));
 });
 
-// Keyboard shortcuts (Undo/Redo, Escape, Armed Show Control Keys)
+// In Show Mode: single-click any cue row to set Standby; double-click to trigger GO!
+elCanvas.addEventListener('click', (e) => {
+  if (store.ui.mode !== 'show') return;
+  if (e.target.closest('button, a, input[type="checkbox"], select')) return;
+  const row = e.target.closest('tr.cue-row[data-item-id]');
+  if (row) {
+    player.setStandby(row.dataset.itemId);
+  }
+});
+
+elCanvas.addEventListener('dblclick', async (e) => {
+  if (store.ui.mode !== 'show') return;
+  if (e.target.closest('button, a, input, select')) return;
+  const row = e.target.closest('tr.cue-row[data-item-id]');
+  if (row) {
+    const t = createTranslator(store.ui.lang);
+    if (player.state.safeGoLock && player.state.hasAudio && player.state.status === 'playing') {
+      showToast(t('safeGoBlockedToast'));
+      return;
+    }
+    if (!player.state.showClockRunning) player.startShowClock();
+    await player.triggerCue(row.dataset.itemId);
+  }
+});
+
+// Keyboard shortcuts (Undo/Redo, QLab Show Control Keys: Space=GO, Shift+Space=Fade&GO, P=Pause, Esc=Panic Fade/Stop, ↑↓=Standby)
 document.addEventListener('keydown', async (e) => {
+  const t = createTranslator(store.ui.lang);
+
   if (e.key === 'Escape') {
-    if (elModalRoot.innerHTML) closeModal();
-    else if (store.ui.openTopMenu) store.setUI({ openTopMenu: null }, ['topbar']);
-    else if (store.ui.openAssignItemId || store.ui.openLinkItemId || store.ui.openAudioItemId) {
+    if (elModalRoot.innerHTML) {
+      closeModal();
+      return;
+    }
+    if (store.ui.openTopMenu) {
+      store.setUI({ openTopMenu: null }, ['topbar']);
+      return;
+    }
+    if (store.ui.openAssignItemId || store.ui.openLinkItemId || store.ui.openAudioItemId) {
       store.setUI({ openAssignItemId: null, openLinkItemId: null, openAudioItemId: null }, ['canvas']);
-    } else if (store.ui.selectedItemIds.size > 0) store.clearSelection();
+      return;
+    }
+    if (store.ui.selectedItemIds.size > 0) {
+      store.clearSelection();
+      return;
+    }
+    // QLab PANIC on Escape in Show Mode (or armed shortcuts): 1st press = Fade Out, Double press = Hard Stop!
+    if ((store.ui.mode === 'show' || player.state.spacebarArmed) && player.isActivelyPlaying()) {
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastPanicEscMs < 1200 || player.state.status === 'fading' || !player.state.hasAudio) {
+        lastPanicEscMs = 0;
+        player.stop();
+        showToast(t('panicStopToast'));
+      } else {
+        lastPanicEscMs = now;
+        player.fadeOut(player.state.fadeDurationSec);
+        showToast(t('panicFadeToast'));
+      }
+    }
     return;
   }
 
   const tag = document.activeElement?.tagName;
-  const isEditing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const isEditing =
+    (tag === 'INPUT' && !document.activeElement.readOnly) ||
+    (tag === 'TEXTAREA' && !document.activeElement.readOnly) ||
+    tag === 'SELECT';
   if (isEditing) return;
 
-  // Armed Live Show Control Shortcuts
+  // Armed QLab Live Show Control Shortcuts
   if (player.state.spacebarArmed && !elModalRoot.innerHTML) {
     if (e.code === 'Space') {
       e.preventDefault();
-      player.togglePlayPause();
+      if (store.ui.mode === 'show' && !player.state.showClockRunning) {
+        player.startShowClock();
+      }
+      if (e.shiftKey) {
+        await player.fadeAndGo(player.state.fadeDurationSec);
+      } else {
+        const res = await player.goStandby();
+        if (!res.ok && res.reason === 'playing_locked') {
+          showToast(t('safeGoBlockedToast'));
+        }
+      }
       return;
     }
     if (e.code === 'Enter') {
       e.preventDefault();
-      const t = createTranslator(store.ui.lang);
+      if (store.ui.mode === 'show' && !player.state.showClockRunning) {
+        player.startShowClock();
+      }
       const res = await player.goStandby();
       if (!res.ok && res.reason === 'playing_locked') {
         showToast(t('safeGoBlockedToast'));
       }
+      return;
+    }
+    if (e.key.toLowerCase() === 'p') {
+      e.preventDefault();
+      player.togglePlayPause();
       return;
     }
     if (e.key.toLowerCase() === 'f') {
@@ -3891,6 +4169,8 @@ let lastActiveItemId = null;
 player.subscribe((p, kind) => {
   if (kind === 'tick' || kind === 'volume') {
     patchPlayerDockTick();
+    const swEl = document.getElementById('live-show-stopwatch');
+    if (swEl) swEl.textContent = formatHHMMSS(p.state.showElapsedSec);
     return;
   }
   if (kind === 'eq') {
@@ -3903,7 +4183,9 @@ player.subscribe((p, kind) => {
 
   // Structural change (active cue, standby, status, folder)
   const activeChanged = p.state.activeItemId !== lastActiveItemId;
+  const standbyChanged = p.state.standbyItemId !== lastStandbyItemId;
   lastActiveItemId = p.state.activeItemId;
+  lastStandbyItemId = p.state.standbyItemId;
 
   // Keep Wake Lock engaged while actively playing audio even in Edit Mode
   if (store.ui.mode === 'show' || p.isActivelyPlaying()) {
@@ -3913,21 +4195,33 @@ player.subscribe((p, kind) => {
   }
 
   render(store, new Set(['topbar', 'canvas', 'player']));
+  broadcastLiveState();
 
-  // Auto-scroll to ON AIR row in Show Mode when active cue changes
-  if (activeChanged && store.ui.mode === 'show' && p.state.activeItemId) {
-    requestAnimationFrame(() => {
-      const row = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(p.state.activeItemId)}"]`);
-      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    });
+  // Auto-scroll to ON AIR or STANDBY row in Show Mode
+  if (store.ui.mode === 'show') {
+    const scrollTargetId = activeChanged
+      ? p.state.activeItemId
+      : standbyChanged
+      ? p.state.standbyItemId
+      : null;
+    if (scrollTargetId) {
+      requestAnimationFrame(() => {
+        const row = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(scrollTargetId)}"]`);
+        if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
+    }
   }
 });
 
-// Live wall clock & schedule variance updater for Show Mode
+// Live wall clock, Show Stopwatch & Live Monitor periodic sync
 setInterval(() => {
   const clockEl = document.getElementById('live-wall-clock');
   if (clockEl) {
     clockEl.textContent = new Date().toLocaleTimeString('en-GB', { hour12: false });
+  }
+  const swEl = document.getElementById('live-show-stopwatch');
+  if (swEl) {
+    swEl.textContent = formatHHMMSS(player.state.showElapsedSec);
   }
   const varEl = document.getElementById('live-schedule-variance');
   if (varEl && player.state.activeItemId) {
@@ -3936,7 +4230,53 @@ setInterval(() => {
     const html = getScheduleVarianceBadge(activeSummary, t);
     if (html) varEl.innerHTML = html;
   }
+  if (liveServer.running && (player.isActivelyPlaying() || player.state.showClockRunning)) {
+    broadcastLiveState();
+  }
 }, 1000);
+
+// Listen to Tauri Wireless Remote commands & connected client count updates
+if (isTauriRuntime() && window.__TAURI__?.event?.listen) {
+  window.__TAURI__.event.listen('live-clients-changed', (ev) => {
+    liveServer.clients = Number(ev.payload) || 0;
+    if (store.ui.mode === 'show') render(store, new Set(['canvas']));
+  });
+
+  window.__TAURI__.event.listen('remote-command', async (ev) => {
+    const { action, item_id } = ev.payload || {};
+    const t = createTranslator(store.ui.lang);
+    switch (action) {
+      case 'go': {
+        if (store.ui.mode === 'show' && !player.state.showClockRunning) player.startShowClock();
+        const res = await player.goStandby();
+        if (!res.ok && res.reason === 'playing_locked') showToast(t('safeGoBlockedToast'));
+        break;
+      }
+      case 'fade_go':
+        if (store.ui.mode === 'show' && !player.state.showClockRunning) player.startShowClock();
+        await player.fadeAndGo(player.state.fadeDurationSec);
+        break;
+      case 'toggle_play':
+        player.togglePlayPause();
+        break;
+      case 'fade_out':
+        player.fadeOut(player.state.fadeDurationSec);
+        break;
+      case 'stop':
+        player.stop();
+        break;
+      case 'step_up':
+        player.stepStandby(-1);
+        break;
+      case 'step_down':
+        player.stepStandby(1);
+        break;
+      case 'set_standby':
+        if (item_id) player.setStandby(item_id);
+        break;
+    }
+  });
+}
 
 // Ensure Cmd+P / Ctrl+P directly from keyboard ALSO prints the clean configured Print Sheet!
 window.addEventListener('beforeprint', () => {
@@ -3951,6 +4291,9 @@ window.addEventListener('beforeunload', (e) => {
   }
 });
 
-store.subscribe(render);
+store.subscribe((s, scopes) => {
+  render(s, scopes);
+  broadcastLiveState();
+});
 render(store, new Set(['all']));
 store.initDB().then(() => player.init());

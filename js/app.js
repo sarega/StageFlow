@@ -4182,37 +4182,40 @@ document.addEventListener('drop', (e) => {
 let lastActiveItemId = null;
 let lastStandbyStepMs = 0;
 
-// Smoothly scroll a cue row into the comfortable visible band of #canvas-pane
+// Smoothly scroll a cue row into the comfortable visible band of .table-scroll-wrap
 // without ever resetting scrollTop or fighting rapid ArrowUp/ArrowDown repeats.
 function scrollCueRowIntoComfortZone(row, { preferInstant = false } = {}) {
-  if (!row || !elCanvas) return;
-  const paneRect = elCanvas.getBoundingClientRect();
+  if (!row) return;
+  const scroller = row.closest('.table-scroll-wrap') || elCanvas;
+  if (!scroller) return;
+
+  const scrollerRect = scroller.getBoundingClientRect();
   const rowRect = row.getBoundingClientRect();
 
-  // Account for sticky table header at top and docked player bar at bottom
-  const thead = elCanvas.querySelector('.cue-table thead');
-  const topGuard = thead ? Math.max(44, thead.getBoundingClientRect().height + 16) : 56;
-  const dock = elPlayerDock && !elPlayerDock.classList.contains('hidden') ? elPlayerDock : null;
-  const bottomGuard = dock ? Math.max(40, dock.getBoundingClientRect().height + 24) : 44;
+  // Account for sticky table header at top of .table-scroll-wrap
+  const thead = scroller.querySelector('.cue-table thead');
+  const topGuard = thead ? Math.max(38, thead.getBoundingClientRect().height + 12) : 44;
+  const bottomGuard = 18;
 
-  const visibleTop = paneRect.top + topGuard;
-  const visibleBottom = paneRect.bottom - bottomGuard;
+  const visibleTop = scrollerRect.top + topGuard;
+  const visibleBottom = scrollerRect.bottom - bottomGuard;
 
-  // Row is already comfortably inside the viewport — do NOT wobble the scroll!
+  // Row is already comfortably inside the visible table viewport — don't wobble!
   if (rowRect.top >= visibleTop && rowRect.bottom <= visibleBottom) {
     return;
   }
 
   let delta = 0;
   if (rowRect.top < visibleTop) {
-    delta = rowRect.top - visibleTop - 16;
+    delta = rowRect.top - visibleTop - 10;
   } else if (rowRect.bottom > visibleBottom) {
-    delta = rowRect.bottom - visibleBottom + 16;
+    delta = rowRect.bottom - visibleBottom + 10;
   }
 
   if (Math.abs(delta) < 2) return;
-  const targetTop = Math.max(0, elCanvas.scrollTop + delta);
-  elCanvas.scrollTo({
+  const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+  const targetTop = Math.max(0, Math.min(maxScroll, scroller.scrollTop + delta));
+  scroller.scrollTo({
     top: targetTop,
     behavior: preferInstant ? 'auto' : 'smooth',
   });

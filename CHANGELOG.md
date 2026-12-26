@@ -2,6 +2,10 @@
 
 All notable changes to **StageFlow — Concert Run-of-Show Organizer & Live Cue Player** are documented in this file.
 
+## [2.1.3] - 2026-12-26
+### Fixed
+- Targeted `.table-scroll-wrap` (instead of `#canvas-pane` which has `overflow: hidden`) in `scrollCueRowIntoComfortZone` so Arrow Up/Down and GO smoothly scroll the cue table into view.
+
 ## [2.1.2] - 2026-12-26
 ### Fixed
 - **Silky-Smooth Arrow Key Navigation in Show Mode (`js/player.js`, `js/app.js`):**

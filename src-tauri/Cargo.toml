@@ -1,6 +1,6 @@
 [package]
 name = "stageflow"
-version = "2.1.2"
+version = "2.1.3"
 description = "StageFlow — Concert Run-of-Show Organizer & Live Cue Player"
 authors = ["StageFlow"]
 edition = "2021"

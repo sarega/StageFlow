@@ -1046,7 +1046,7 @@ export class LiveAudioPlayer {
       deck.audio.src = deck.objectUrl;
       deck.audio.load();
       this.state.standbyPreloaded = true;
-      this.emit('structural');
+      this.emit('standby');
     } catch {
       if (token !== this._preloadToken) return;
       deck.preloadedSongId = null;
@@ -1091,10 +1091,11 @@ export class LiveAudioPlayer {
   }
 
   setStandby(itemId) {
+    if (this.state.standbyItemId === itemId && !this._queueEnded) return;
     this._queueEnded = false;
     this.state.standbyItemId = itemId;
     this._preloadStandby();
-    this.emit('structural');
+    this.emit('standby');
   }
 
   stepStandby(delta) {

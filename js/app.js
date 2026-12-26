@@ -4180,6 +4180,134 @@ document.addEventListener('drop', (e) => {
 // ============================================================
 
 let lastActiveItemId = null;
+let lastStandbyStepMs = 0;
+
+// Smoothly scroll a cue row into the comfortable visible band of #canvas-pane
+// without ever resetting scrollTop or fighting rapid ArrowUp/ArrowDown repeats.
+function scrollCueRowIntoComfortZone(row, { preferInstant = false } = {}) {
+  if (!row || !elCanvas) return;
+  const paneRect = elCanvas.getBoundingClientRect();
+  const rowRect = row.getBoundingClientRect();
+
+  // Account for sticky table header at top and docked player bar at bottom
+  const thead = elCanvas.querySelector('.cue-table thead');
+  const topGuard = thead ? Math.max(44, thead.getBoundingClientRect().height + 16) : 56;
+  const dock = elPlayerDock && !elPlayerDock.classList.contains('hidden') ? elPlayerDock : null;
+  const bottomGuard = dock ? Math.max(40, dock.getBoundingClientRect().height + 24) : 44;
+
+  const visibleTop = paneRect.top + topGuard;
+  const visibleBottom = paneRect.bottom - bottomGuard;
+
+  // Row is already comfortably inside the viewport — do NOT wobble the scroll!
+  if (rowRect.top >= visibleTop && rowRect.bottom <= visibleBottom) {
+    return;
+  }
+
+  let delta = 0;
+  if (rowRect.top < visibleTop) {
+    delta = rowRect.top - visibleTop - 16;
+  } else if (rowRect.bottom > visibleBottom) {
+    delta = rowRect.bottom - visibleBottom + 16;
+  }
+
+  if (Math.abs(delta) < 2) return;
+  const targetTop = Math.max(0, elCanvas.scrollTop + delta);
+  elCanvas.scrollTo({
+    top: targetTop,
+    behavior: preferInstant ? 'auto' : 'smooth',
+  });
+}
+
+// Zero-rebuild in-place DOM patch when Standby changes (ArrowUp/ArrowDown/Row Click/Preload).
+// Eliminates innerHTML rebuilds, flicker, and scroll bounce completely!
+function patchStandbyInPlace(prevStandbyId, nextStandbyId, { shouldScroll = false } = {}) {
+  const isShowMode = store.ui.mode === 'show';
+
+  // 1. Update old Standby row in place
+  if (prevStandbyId && prevStandbyId !== nextStandbyId) {
+    const oldRow = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(prevStandbyId)}"]`);
+    if (oldRow) {
+      oldRow.classList.remove('is-standby');
+      const oldPill = oldRow.querySelector('.live-pill.standby');
+      if (oldPill) oldPill.remove();
+    }
+  }
+
+  // 2. Update new Standby row in place
+  let newRow = null;
+  if (nextStandbyId) {
+    newRow = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(nextStandbyId)}"]`);
+    if (newRow) {
+      const isOnAir = player.state.activeItemId === nextStandbyId && player.state.status !== 'idle';
+      if (!isOnAir) {
+        newRow.classList.add('is-standby');
+        if (isShowMode && !newRow.querySelector('.live-pill.standby')) {
+          const wrap = newRow.querySelector('.cell-no-wrap');
+          if (wrap) {
+            const pill = document.createElement('span');
+            pill.className = 'live-pill standby';
+            pill.textContent = 'NEXT';
+            const clockEl = wrap.querySelector('.cue-clock');
+            if (clockEl) wrap.insertBefore(pill, clockEl);
+            else wrap.appendChild(pill);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Patch Show Console STANDBY card + GO button in place (if in Show Mode)
+  const banner = document.getElementById('show-console-banner');
+  if (banner) {
+    const t = createTranslator(store.ui.lang);
+    const standbySummary = getItemSummary(nextStandbyId);
+    const standbyBox = banner.querySelector('.show-cue-box.standby');
+    if (standbyBox) {
+      const titleEl = standbyBox.querySelector('.show-cue-title');
+      const metaEl = standbyBox.querySelector('.show-cue-meta');
+      const labelRow = standbyBox.querySelector('.show-cue-label-row');
+      if (titleEl) {
+        titleEl.textContent = standbySummary ? `${standbySummary.badge} ${standbySummary.title}` : '—';
+      }
+      if (metaEl) {
+        metaEl.textContent = standbySummary ? standbySummary.meta : '';
+      }
+      if (labelRow) {
+        let prePill = labelRow.querySelector('.preloaded-pill');
+        if (player.state.standbyPreloaded) {
+          if (!prePill) {
+            prePill = document.createElement('span');
+            prePill.className = 'preloaded-pill';
+            prePill.textContent = t('standbyReadyBadge');
+            labelRow.appendChild(prePill);
+          }
+        } else if (prePill) {
+          prePill.remove();
+        }
+      }
+    }
+    const goBtn = banner.querySelector('.btn-go-live');
+    if (goBtn) {
+      goBtn.disabled = !standbySummary;
+      const sub = goBtn.querySelector('.go-sub-text');
+      if (sub) sub.textContent = standbySummary ? standbySummary.badge : '';
+    }
+  }
+
+  // 4. Patch Player Dock Next/GO button disabled state
+  const dockGoBtn = elPlayerDock?.querySelector('[data-action="player-go"]');
+  if (dockGoBtn) {
+    dockGoBtn.disabled = !nextStandbyId;
+  }
+
+  // 5. Smooth comfort-zone scroll ONLY when standby actually moved
+  if (shouldScroll && isShowMode && newRow) {
+    const now = Date.now();
+    const isRapidRepeat = now - lastStandbyStepMs < 160;
+    lastStandbyStepMs = now;
+    scrollCueRowIntoComfortZone(newRow, { preferInstant: isRapidRepeat });
+  }
+}
 
 window.addEventListener('stageflow-save-error', () => showToast('บันทึกไม่สำเร็จ กรุณาสำรองโปรเจกต์ทันที'));
 player.subscribe((p, kind) => {
@@ -4197,10 +4325,17 @@ player.subscribe((p, kind) => {
     }
     return;
   }
+  if (kind === 'standby') {
+    const prevStandby = lastStandbyItemId;
+    const standbyChanged = p.state.standbyItemId !== prevStandby;
+    lastStandbyItemId = p.state.standbyItemId;
+    patchStandbyInPlace(prevStandby, p.state.standbyItemId, { shouldScroll: standbyChanged });
+    if (standbyChanged) broadcastLiveState();
+    return;
+  }
 
-  // Structural change (active cue, standby, status, folder)
+  // Structural change (active cue, status, folder)
   const activeChanged = p.state.activeItemId !== lastActiveItemId;
-  const standbyChanged = p.state.standbyItemId !== lastStandbyItemId;
   lastActiveItemId = p.state.activeItemId;
   lastStandbyItemId = p.state.standbyItemId;
 
@@ -4214,19 +4349,12 @@ player.subscribe((p, kind) => {
   render(store, new Set(['topbar', 'canvas', 'player']));
   broadcastLiveState();
 
-  // Auto-scroll to ON AIR or STANDBY row in Show Mode
-  if (store.ui.mode === 'show') {
-    const scrollTargetId = activeChanged
-      ? p.state.activeItemId
-      : standbyChanged
-      ? p.state.standbyItemId
-      : null;
-    if (scrollTargetId) {
-      requestAnimationFrame(() => {
-        const row = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(scrollTargetId)}"]`);
-        if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      });
-    }
+  // Smoothly scroll ON AIR row into comfort zone in Show Mode when active cue changes
+  if (store.ui.mode === 'show' && activeChanged && p.state.activeItemId) {
+    requestAnimationFrame(() => {
+      const row = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(p.state.activeItemId)}"]`);
+      if (row) scrollCueRowIntoComfortZone(row);
+    });
   }
 });
 

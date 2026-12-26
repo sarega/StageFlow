@@ -8,7 +8,7 @@ import {
   dbCleanupOrphanAudioBlobs,
 } from './db.js';
 
-export const APP_VERSION = '2.1.1';
+export const APP_VERSION = '2.1.2';
 
 const STORAGE_KEY = 'stageflow_concert_project_v1';
 const PREFS_KEY = 'stageflow_prefs_v1';

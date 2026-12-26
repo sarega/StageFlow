@@ -2,6 +2,12 @@
 
 All notable changes to **StageFlow — Concert Run-of-Show Organizer & Live Cue Player** are documented in this file.
 
+## [2.1.2] - 2026-12-26
+### Fixed
+- **Silky-Smooth Arrow Key Navigation in Show Mode (`js/player.js`, `js/app.js`):**
+  - Replaced full table `innerHTML` rebuilds on Standby changes (`↑` / `↓`, row click, and async preload completion) with zero-rebuild in-place DOM patching (`patchStandbyInPlace`).
+  - Added viewport-aware comfort-zone scrolling (`scrollCueRowIntoComfortZone`) accounting for the sticky header and bottom Player Dock, eliminating scroll jumps and bounce even when holding Arrow keys rapidly.
+
 ## [2.1.1] - 2026-12-26
 - Cancel pending audio starts on STOP, guard GO during loading and fades, and leave standby empty after the finale.
 - Check required tracks, invalidate stale preloads, prioritize Panic and suppress repeated keyboard commands.

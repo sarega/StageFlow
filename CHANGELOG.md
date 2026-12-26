@@ -2,6 +2,12 @@
 
 All notable changes to **StageFlow — Concert Run-of-Show Organizer & Live Cue Player** are documented in this file.
 
+## [2.1.1] - 2026-12-26
+- Cancel pending audio starts on STOP, guard GO during loading and fades, and leave standby empty after the finale.
+- Check required tracks, invalidate stale preloads, prioritize Panic and suppress repeated keyboard commands.
+- Save project snapshots immediately and add portable .stageflow archives for project data and linked or attached audio.
+- Read fragmented HTTP requests, confirm wireless actions in the player, and flag stale monitor data.
+
 ## [2.1.0] - 2026-12-26
 ### Added
 - **QLab-Style Show Mode (`js/app.js`, `js/player.js`, `styles.css`)**

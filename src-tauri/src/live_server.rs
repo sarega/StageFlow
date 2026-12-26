@@ -24,6 +24,7 @@ pub struct LiveServerStatus {
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct RemoteCommandPayload {
+    pub request_id: usize,
     pub action: String,
     pub item_id: Option<String>,
 }
@@ -41,7 +42,10 @@ struct PinRequest {
     pin: String,
 }
 
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 struct SharedLive {
+    closed: tokio::sync::watch::Sender<bool>,
+    pending: Mutex<std::collections::HashMap<usize, oneshot::Sender<bool>>>,
     latest_state: Mutex<String>,
     tx: broadcast::Sender<String>,
     pin: String,
@@ -103,9 +107,18 @@ impl LiveServerManager {
         }
     }
 
+    pub fn acknowledge(&self, id: usize, ok: bool) {
+        if let Some(server) = self.inner.lock().unwrap().as_ref() {
+            if let Some(reply) = server.shared.pending.lock().unwrap().remove(&id) {
+                let _ = reply.send(ok);
+            }
+        }
+    }
+
     pub fn stop(&self) {
         let mut guard = self.inner.lock().unwrap();
         if let Some(mut srv) = guard.take() {
+            srv.shared.closed.send_replace(true);
             if let Some(tx) = srv.shutdown_tx.take() {
                 let _ = tx.send(());
             }
@@ -141,6 +154,8 @@ impl LiveServerManager {
 
         let (tx, _rx) = broadcast::channel::<String>(32);
         let shared = Arc::new(SharedLive {
+            closed: tokio::sync::watch::channel(false).0,
+            pending: Mutex::new(Default::default()),
             latest_state: Mutex::new("{}".to_string()),
             tx,
             pin: pin.clone(),
@@ -162,7 +177,12 @@ impl LiveServerManager {
                             let s_clone = Arc::clone(&shared_for_task);
                             let a_clone = app_for_task.clone();
                             tauri::async_runtime::spawn(async move {
-                                handle_connection(stream, s_clone, a_clone).await;
+                                let mut closed = s_clone.closed.subscribe();
+                                if *closed.borrow() { return; }
+                                tokio::select! {
+                                    _ = closed.changed() => (),
+                                    _ = handle_connection(stream, s_clone, a_clone) => (),
+                                }
                             });
                         }
                     }
@@ -236,13 +256,30 @@ async fn write_response(stream: &mut TcpStream, status: &str, content_type: &str
     let _ = stream.flush().await;
 }
 
-async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedLive>, app: AppHandle) {
-    let mut buf = vec![0u8; 8192];
-    let n = match stream.read(&mut buf).await {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
+async fn read_request(stream: &mut (impl tokio::io::AsyncRead + Unpin), buf: &mut [u8]) -> Option<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        let count = stream.read(&mut buf[n..]).await.ok()?;
+        if count == 0 { return None; }
+        n += count;
+        if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&buf[..end]).ok()?;
+            let mut size = 0usize;
+            for (key, value) in headers.lines().filter_map(|line| line.split_once(':')) {
+                if key.eq_ignore_ascii_case("content-length") { size = value.trim().parse().ok()?; }
+            }
+            let needed = (end + 4).checked_add(size)?;
+            if needed > buf.len() { return None; }
+            if n >= needed { return Some(needed); }
+        }
+    }
+    None
+}
 
+async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedLive>, app: AppHandle) {
+    let mut buf = [0u8; 8192];
+    let Ok(Some(n)) = tokio::time::timeout(std::time::Duration::from_secs(4),
+        read_request(&mut stream, &mut buf)).await else { return };
     let req_str = String::from_utf8_lossy(&buf[..n]);
     let mut lines = req_str.lines();
     let request_line = lines.next().unwrap_or("");
@@ -335,14 +372,23 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedLive>, app: 
     if method == "POST" && path == "/api/command" {
         if let Ok(req) = serde_json::from_str::<CommandRequest>(body) {
             if req.pin == shared.pin {
-                let _ = app.emit(
-                    "remote-command",
-                    RemoteCommandPayload {
-                        action: req.action,
-                        item_id: req.item_id,
-                    },
-                );
-                write_response(&mut stream, "200 OK", "application/json", b"{\"ok\":true}").await;
+                let request_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = oneshot::channel();
+                shared.pending.lock().unwrap().insert(request_id, tx);
+                let sent = app.emit("remote-command", RemoteCommandPayload {
+                    request_id, action: req.action, item_id: req.item_id,
+                }).is_ok();
+                let result = if sent {
+                    tokio::time::timeout(std::time::Duration::from_secs(12), rx).await.ok().and_then(Result::ok)
+                } else { None };
+                shared.pending.lock().unwrap().remove(&request_id);
+                let status = match result {
+                    Some(true) => "200 OK",
+                    Some(false) => "409 Conflict",
+                    None => "504 Gateway Timeout",
+                };
+                let body: &[u8] = if result == Some(true) { br#"{"ok":true}"# } else { br#"{"ok":false}"# };
+                write_response(&mut stream, status, "application/json", body).await;
                 return;
             }
         }
@@ -351,4 +397,18 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedLive>, app: 
     }
 
     write_response(&mut stream, "404 Not Found", "text/plain", b"Not Found").await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn fragmented_body() {
+        let (mut writer, mut reader) = tokio::io::duplex(3);
+        let request = b"POST /api/command HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
+        let mut buf = [0; 128];
+        let (written, n) = tokio::join!(writer.write_all(request), read_request(&mut reader, &mut buf));
+        written.unwrap();
+        assert_eq!(&buf[..n.unwrap()], request);
+    }
 }

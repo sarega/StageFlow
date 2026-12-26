@@ -1,3 +1,4 @@
+import { createBackup, restoreBackup } from './backup.js';
 import {
   APP_VERSION,
   ConcertStore,
@@ -533,7 +534,7 @@ function renderTopbar(t, computed) {
       : t('audioFolderBtn');
 
   const preflight = player.getPreflightStats();
-  const missingCount = preflight.missing.length;
+  const missingCount = preflight.missing.length + preflight.bktWithoutAudio.length;
 
   const projectsMenuHtml =
     ui.openTopMenu === 'projects'
@@ -1040,7 +1041,7 @@ function renderCanvas(t, computed) {
                 const meta = flatMap.get(item.id);
                 const clock = addSecondsToClock(project.meta.startTime, meta.startOffsetSec);
                 const isSelected = !isShowMode && ui.selectedItemIds.has(item.id);
-                const isOnAir = player.state.activeItemId === item.id && player.state.status !== 'idle';
+                const isOnAir = player.state.activeItemId === item.id && ['playing','live_cue','fading'].includes(player.state.status);
                 const isStandby = player.state.standbyItemId === item.id;
                 const rowStateClass = isOnAir ? 'is-on-air' : isStandby ? 'is-standby' : '';
 
@@ -2925,7 +2926,8 @@ function openExportModal() {
                 <div class="export-option">
                   <div>
                     <h4>${esc(t('exportJsonTitle'))}</h4>
-                    <p>${esc(t('exportJsonDesc'))}</p>
+                    <p>${esc(t('exportJsonDesc'))} • JSON ไม่รวมเสียง</p>
+                    <button type="button" class="btn" id="exp-backup">สำรองโปรเจกต์พร้อมเสียง (.stageflow)</button>
                   </div>
                   <div style="display:flex;gap:8px;flex-wrap:wrap;">
                     <button type="button" class="btn btn-primary" id="exp-json-now">${icon('save', 14)} ${esc(t('exportJsonAction'))}</button>
@@ -3083,6 +3085,21 @@ function openExportModal() {
     });
   }
 
+  document.getElementById('exp-backup')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      if (player.isActivelyPlaying()) throw Error('กรุณาหยุดเล่นก่อนสำรองเสียง');
+      const link = document.createElement('a');
+      link.download = (store.project.meta.title || 'StageFlow') + '.stageflow';
+      link.href = URL.createObjectURL(await createBackup(store.project, player));
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    } catch (error) { showToast(error.message); }
+    finally { button.disabled = false; }
+  });
   const btnJson = document.getElementById('exp-json-now');
   if (btnJson) {
     btnJson.addEventListener('click', () => {
@@ -3525,7 +3542,8 @@ document.addEventListener('click', async (e) => {
       ) {
         player.togglePlayPause();
       } else {
-        player.triggerCue(itemId);
+        const result = await player.triggerCue(itemId);
+        if (result.reason === 'playing_locked') showToast(t('safeGoBlockedToast'));
       }
       break;
     }
@@ -3533,9 +3551,6 @@ document.addEventListener('click', async (e) => {
       player.setStandby(btn.dataset.itemId);
       break;
     case 'player-go': {
-      if (store.ui.mode === 'show' && !player.state.showClockRunning) {
-        player.startShowClock();
-      }
       const res = await player.goStandby();
       if (!res.ok && res.reason === 'playing_locked') {
         showToast(t('safeGoBlockedToast'));
@@ -3544,9 +3559,6 @@ document.addEventListener('click', async (e) => {
       break;
     }
     case 'player-fade-go':
-      if (store.ui.mode === 'show' && !player.state.showClockRunning) {
-        player.startShowClock();
-      }
       await player.fadeAndGo(player.state.fadeDurationSec);
       if (btn.blur) btn.blur();
       break;
@@ -3818,7 +3830,7 @@ document.addEventListener('change', (e) => {
   }
   if (e.target.dataset.selectFolderAudio) {
     const songId = e.target.dataset.selectFolderAudio;
-    store.updateSong(songId, { audioFileName: e.target.value }, { scopes: ['canvas'] });
+    store.updateSong(songId, { audioFileName: e.target.value, preferAttached: false }, { scopes: ['canvas'] });
     store.setUI({ openAudioItemId: null }, ['canvas']);
     player._preloadStandby();
     return;
@@ -3865,9 +3877,12 @@ elImportInput.addEventListener('change', async (e) => {
   if (!file) return;
   const t = createTranslator(store.ui.lang);
   try {
-    const text = await file.text();
-    const data = JSON.parse(text);
-    await store.importProject(data);
+    if (player.isActivelyPlaying()) return showToast('กรุณาหยุดเล่นก่อนนำเข้า');
+    if (/\.stageflow$/i.test(file.name)) {
+      await restoreBackup(file, store);
+      await player.refreshBlobMeta();
+      player.setStandby(store.getFlatItems()[0]?.item.id || null);
+    } else await store.importProject(JSON.parse(await file.text()));
     showToast(t('toastImported'));
   } catch {
     showToast(t('toastImportError'));
@@ -3881,7 +3896,8 @@ elSingleAudioInput.addEventListener('change', async (e) => {
   pendingSingleAudioSongId = null;
   if (!file || !songId) return;
   const t = createTranslator(store.ui.lang);
-  await player.attachSingleFileToSong(songId, file);
+  try { await player.attachSingleFileToSong(songId, file); }
+  catch { showToast('บันทึกไฟล์เสียงไม่สำเร็จ'); return; }
   store.setUI({ openAudioItemId: null }, ['canvas']);
   showToast(t('toastAudioAttached', { name: file.name }));
 });
@@ -3906,7 +3922,6 @@ elCanvas.addEventListener('dblclick', async (e) => {
       showToast(t('safeGoBlockedToast'));
       return;
     }
-    if (!player.state.showClockRunning) player.startShowClock();
     await player.triggerCue(row.dataset.itemId);
   }
 });
@@ -3916,6 +3931,22 @@ document.addEventListener('keydown', async (e) => {
   const t = createTranslator(store.ui.lang);
 
   if (e.key === 'Escape') {
+    if (e.repeat) return;
+    // QLab PANIC on Escape in Show Mode (or armed shortcuts): 1st press = Fade Out, Double press = Hard Stop!
+    if ((store.ui.mode === 'show' || player.state.spacebarArmed) && player.isActivelyPlaying()) {
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastPanicEscMs < 1200 || ['loading','fading'].includes(player.state.status) || !player.state.hasAudio) {
+        lastPanicEscMs = 0;
+        player.stop();
+        showToast(t('panicStopToast'));
+      } else {
+        lastPanicEscMs = now;
+        player.fadeOut(player.state.fadeDurationSec);
+        showToast(t('panicFadeToast'));
+      }
+      return;
+    }
     if (elModalRoot.innerHTML) {
       closeModal();
       return;
@@ -3932,20 +3963,6 @@ document.addEventListener('keydown', async (e) => {
       store.clearSelection();
       return;
     }
-    // QLab PANIC on Escape in Show Mode (or armed shortcuts): 1st press = Fade Out, Double press = Hard Stop!
-    if ((store.ui.mode === 'show' || player.state.spacebarArmed) && player.isActivelyPlaying()) {
-      e.preventDefault();
-      const now = Date.now();
-      if (now - lastPanicEscMs < 1200 || player.state.status === 'fading' || !player.state.hasAudio) {
-        lastPanicEscMs = 0;
-        player.stop();
-        showToast(t('panicStopToast'));
-      } else {
-        lastPanicEscMs = now;
-        player.fadeOut(player.state.fadeDurationSec);
-        showToast(t('panicFadeToast'));
-      }
-    }
     return;
   }
 
@@ -3955,14 +3972,15 @@ document.addEventListener('keydown', async (e) => {
     (tag === 'TEXTAREA' && !document.activeElement.readOnly) ||
     tag === 'SELECT';
   if (isEditing) return;
+  if (e.repeat && player.state.spacebarArmed && ['Space','Enter','KeyP','KeyF'].includes(e.code)) {
+    e.preventDefault();
+    return;
+  }
 
   // Armed QLab Live Show Control Shortcuts
   if (player.state.spacebarArmed && !elModalRoot.innerHTML) {
     if (e.code === 'Space') {
       e.preventDefault();
-      if (store.ui.mode === 'show' && !player.state.showClockRunning) {
-        player.startShowClock();
-      }
       if (e.shiftKey) {
         await player.fadeAndGo(player.state.fadeDurationSec);
       } else {
@@ -3975,9 +3993,6 @@ document.addEventListener('keydown', async (e) => {
     }
     if (e.code === 'Enter') {
       e.preventDefault();
-      if (store.ui.mode === 'show' && !player.state.showClockRunning) {
-        player.startShowClock();
-      }
       const res = await player.goStandby();
       if (!res.ok && res.reason === 'playing_locked') {
         showToast(t('safeGoBlockedToast'));
@@ -4166,7 +4181,9 @@ document.addEventListener('drop', (e) => {
 
 let lastActiveItemId = null;
 
+window.addEventListener('stageflow-save-error', () => showToast('บันทึกไม่สำเร็จ กรุณาสำรองโปรเจกต์ทันที'));
 player.subscribe((p, kind) => {
+  if (kind === 'structural' && p.state.error) showToast(p.state.error);
   if (kind === 'tick' || kind === 'volume') {
     patchPlayerDockTick();
     const swEl = document.getElementById('live-show-stopwatch');
@@ -4230,7 +4247,7 @@ setInterval(() => {
     const html = getScheduleVarianceBadge(activeSummary, t);
     if (html) varEl.innerHTML = html;
   }
-  if (liveServer.running && (player.isActivelyPlaying() || player.state.showClockRunning)) {
+  if (liveServer.running) {
     broadcastLiveState();
   }
 }, 1000);
@@ -4243,37 +4260,45 @@ if (isTauriRuntime() && window.__TAURI__?.event?.listen) {
   });
 
   window.__TAURI__.event.listen('remote-command', async (ev) => {
-    const { action, item_id } = ev.payload || {};
-    const t = createTranslator(store.ui.lang);
-    switch (action) {
-      case 'go': {
-        if (store.ui.mode === 'show' && !player.state.showClockRunning) player.startShowClock();
-        const res = await player.goStandby();
-        if (!res.ok && res.reason === 'playing_locked') showToast(t('safeGoBlockedToast'));
-        break;
+    const { action, item_id, request_id } = ev.payload || {};
+    let ok = false;
+    try {
+      switch (action) {
+        case 'go':
+        case 'fade_go': {
+          const result = await (action === 'go' ? player.goStandby() : player.fadeAndGo());
+          ok = result.ok;
+          break;
+        }
+        case 'toggle_play': {
+          const before = player.state.status;
+          await player.togglePlayPause();
+          ok = before !== player.state.status && ['playing','live_cue','paused'].includes(player.state.status);
+          break;
+        }
+        case 'fade_out':
+          player.fadeOut();
+          ok = ['idle','fading'].includes(player.state.status);
+          break;
+        case 'stop':
+          player.stop();
+          ok = player.state.status === 'idle';
+          break;
+        case 'step_up':
+        case 'step_down': {
+          const before = player.state.standbyItemId;
+          player.stepStandby(action === 'step_up' ? -1 : 1);
+          ok = before !== player.state.standbyItemId;
+          break;
+        }
+        case 'set_standby':
+          if (store.getFlatItems().some(x => x.item.id === item_id)) {
+            player.setStandby(item_id);
+            ok = true;
+          }
       }
-      case 'fade_go':
-        if (store.ui.mode === 'show' && !player.state.showClockRunning) player.startShowClock();
-        await player.fadeAndGo(player.state.fadeDurationSec);
-        break;
-      case 'toggle_play':
-        player.togglePlayPause();
-        break;
-      case 'fade_out':
-        player.fadeOut(player.state.fadeDurationSec);
-        break;
-      case 'stop':
-        player.stop();
-        break;
-      case 'step_up':
-        player.stepStandby(-1);
-        break;
-      case 'step_down':
-        player.stepStandby(1);
-        break;
-      case 'set_standby':
-        if (item_id) player.setStandby(item_id);
-        break;
+    } finally {
+      await window.__TAURI__.core.invoke('acknowledge_remote', { requestId: request_id, ok });
     }
   });
 }
@@ -4285,13 +4310,19 @@ window.addEventListener('beforeprint', () => {
 
 // Protect against accidental tab close / reload while audio is ON AIR
 window.addEventListener('beforeunload', (e) => {
-  if (player.isActivelyPlaying()) {
+  if (store.pendingWrites || player.isActivelyPlaying()) {
     e.preventDefault();
     e.returnValue = '';
   }
 });
 
+let displayedProject = store.project.id;
 store.subscribe((s, scopes) => {
+  if (displayedProject !== s.project.id) {
+    displayedProject = s.project.id;
+    player.stop();
+    player.setStandby(s.getFlatItems()[0]?.item.id || null);
+  }
   render(s, scopes);
   broadcastLiveState();
 });

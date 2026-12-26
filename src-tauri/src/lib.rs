@@ -113,6 +113,11 @@ fn broadcast_live_state(mgr: State<'_, LiveServerManager>, state_json: String) {
     mgr.broadcast(state_json);
 }
 
+#[tauri::command]
+fn acknowledge_remote(mgr: tauri::State<'_, LiveServerManager>, request_id: usize, ok: bool) {
+    mgr.acknowledge(request_id, ok);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -124,7 +129,8 @@ pub fn run() {
             start_live_server,
             stop_live_server,
             get_live_server_status,
-            broadcast_live_state
+            broadcast_live_state,
+            acknowledge_remote
         ])
         .run(tauri::generate_context!())
         .expect("error while running StageFlow");

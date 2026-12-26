@@ -203,6 +203,9 @@ export class LiveAudioPlayer {
     this._liveTimerStartMs = 0;
     this._liveTimerOffsetSec = 0;
     this._lastGoMs = 0;
+    this._generation = 0;
+    this._mediaRevision = 0;
+    this._queueEnded = false;
     this._preloadToken = 0;
     this._listeners = new Set();
 
@@ -506,7 +509,8 @@ export class LiveAudioPlayer {
     });
 
     audio.addEventListener('ended', () => {
-      if (deck.index !== this.activeDeckIdx) return;
+      if (deck.index !== this.activeDeckIdx || !audio.ended || !this.state.hasAudio ||
+          !['playing', 'fading'].includes(this.state.status)) return;
       // CRITICAL LIVE-SHOW RULE: Auto-stop at end, NEVER auto-play next song!
       this._cancelFade();
       this.state.status = 'ended';
@@ -516,10 +520,13 @@ export class LiveAudioPlayer {
     });
 
     audio.addEventListener('error', () => {
-      if (deck.index !== this.activeDeckIdx || !this.state.hasAudio) return;
+      if (deck.index !== this.activeDeckIdx || !audio.error || !this.state.hasAudio ||
+          this.state.status === 'idle') return;
       this._cancelFade();
       this.state.status = 'idle';
+      this._generation++;
       this.state.error = 'Audio playback error';
+      this.setStandby(this.state.activeItemId);
       this.emit('structural');
     });
   }
@@ -663,6 +670,7 @@ export class LiveAudioPlayer {
     this.tauriFolderPath = '';
     this.folderName = '';
     this.folderPermission = 'none';
+    this._mediaRevision++;
     this.folderFiles.clear();
     await dbDeleteSetting(FOLDER_KEY);
     await dbDeleteSetting(TAURI_FOLDER_KEY);
@@ -670,6 +678,7 @@ export class LiveAudioPlayer {
   }
 
   async _scanFolder() {
+    this._mediaRevision++;
     this.folderFiles.clear();
 
     if (isTauriRuntime()) {
@@ -756,7 +765,7 @@ export class LiveAudioPlayer {
     let matched = 0;
     this.store.mutate((p) => {
       for (const song of p.assets.songs) {
-        if (song.audioFileName && this.folderFiles.has(song.audioFileName)) continue;
+        if (this.getSongAudioStatus(song).playable) continue;
         const songFull = normalize(song.title);
         const songCore = normalize(stripParens(song.title));
         const songTokens = tokenize(song.title);
@@ -791,6 +800,7 @@ export class LiveAudioPlayer {
         }
 
         if (best && bestScore >= 60) {
+          song.preferAttached = false;
           song.audioFileName = best.fn;
           matched += 1;
         }
@@ -881,7 +891,10 @@ export class LiveAudioPlayer {
       if (entry.item.type !== 'song') continue;
       totalSongs += 1;
       const song = this.store.getSongById(entry.item.songId);
-      if (!song) continue;
+      if (!song) {
+        missing.push({ itemId: entry.item.id, songNo: entry.songNumber, title: 'Missing song', reason: 'missing' });
+        continue;
+      }
       const st = this.getSongAudioStatus(song);
       if (st.playable) {
         playable += 1;
@@ -901,9 +914,10 @@ export class LiveAudioPlayer {
 
   async attachSingleFileToSong(songId, file) {
     if (!file) return false;
-    await dbPutAudioBlob(songId, file);
+    if (!await dbPutAudioBlob(songId, file)) throw new Error('Audio save failed');
+    this._mediaRevision++;
     await this.refreshBlobMeta();
-    this.store.updateSong(songId, { audioFileName: file.name }, { scopes: ['canvas'] });
+    this.store.updateSong(songId, { audioFileName: file.name, preferAttached: true }, { scopes: ['canvas'] });
     this._preloadStandby();
     this.emit('structural');
     return true;
@@ -912,7 +926,7 @@ export class LiveAudioPlayer {
   async detachAudioFromSong(songId) {
     await dbDeleteAudioBlob(songId);
     await this.refreshBlobMeta();
-    this.store.updateSong(songId, { audioFileName: '' }, { scopes: ['canvas'] });
+    this.store.updateSong(songId, { audioFileName: '', preferAttached: false }, { scopes: ['canvas'] });
     if (this.state.activeSongId === songId) {
       this.stop();
     }
@@ -922,11 +936,11 @@ export class LiveAudioPlayer {
 
   getSongAudioStatus(song) {
     if (!song) return { playable: false, source: 'none', fileName: '' };
-    if (song.audioFileName && this.folderFiles.has(song.audioFileName)) {
+    if (!song.preferAttached && song.audioFileName && this.folderFiles.has(song.audioFileName)) {
       return { playable: true, source: 'folder', fileName: song.audioFileName };
     }
     const blobInfo = this.blobMeta.get(song.id);
-    if (blobInfo) {
+    if (blobInfo && (!song.audioFileName || song.audioFileName === blobInfo.fileName)) {
       return { playable: true, source: 'blob', fileName: blobInfo.fileName };
     }
     if (song.audioFileName) {
@@ -951,7 +965,7 @@ export class LiveAudioPlayer {
   }
 
   async _resolveAudioSrcForSong(song) {
-    if (song.audioFileName && this.folderFiles.has(song.audioFileName)) {
+    if (!song.preferAttached && song.audioFileName && this.folderFiles.has(song.audioFileName)) {
       const entry = this.folderFiles.get(song.audioFileName);
       if (typeof entry === 'string' && isTauriRuntime()) {
         const assetUrl = window.__TAURI__.core.convertFileSrc(entry);
@@ -1011,7 +1025,7 @@ export class LiveAudioPlayer {
       return;
     }
 
-    const fileKey = `${song.id}|${status.source}|${status.fileName}`;
+    const fileKey = `${this._mediaRevision}|${song.id}|${status.source}|${status.fileName}`;
     if (deck.preloadedFileKey === fileKey && deck.objectUrl) {
       this.state.standbyPreloaded = true;
       return;
@@ -1019,7 +1033,10 @@ export class LiveAudioPlayer {
 
     try {
       const src = await this._resolveAudioSrcForSong(song);
-      if (token !== this._preloadToken || !src) return;
+      if (token !== this._preloadToken || deck !== this.standbyDeck || !src) {
+        if (src?.isObjectUrl) URL.revokeObjectURL(src.url);
+        return;
+      }
       this._revokeDeckUrl(deck);
       deck.objectUrl = src.url;
       deck.preloadedSongId = song.id;
@@ -1031,6 +1048,7 @@ export class LiveAudioPlayer {
       this.state.standbyPreloaded = true;
       this.emit('structural');
     } catch {
+      if (token !== this._preloadToken) return;
       deck.preloadedSongId = null;
       deck.preloadedFileKey = null;
     }
@@ -1040,6 +1058,7 @@ export class LiveAudioPlayer {
 
   isActivelyPlaying() {
     return (
+      this.state.status === 'loading' ||
       this.state.status === 'playing' ||
       this.state.status === 'live_cue' ||
       this.state.status === 'fading'
@@ -1054,6 +1073,9 @@ export class LiveAudioPlayer {
     }
     const exists = flat.some((x) => x.item.id === this.state.standbyItemId);
     if (!exists) {
+      if (this._queueEnded && this.state.activeProjectId === (this.store.project?.id || null) &&
+          flat.some(x => x.item.id === this.state.activeItemId)) return;
+      this._queueEnded = false;
       this.state.standbyItemId = flat[0].item.id;
       this._preloadStandby();
     }
@@ -1069,6 +1091,7 @@ export class LiveAudioPlayer {
   }
 
   setStandby(itemId) {
+    this._queueEnded = false;
     this.state.standbyItemId = itemId;
     this._preloadStandby();
     this.emit('structural');
@@ -1078,7 +1101,8 @@ export class LiveAudioPlayer {
     const flat = this.store.getFlatItems();
     if (!flat.length) return;
     const idx = flat.findIndex((x) => x.item.id === this.state.standbyItemId);
-    const base = idx < 0 ? 0 : idx;
+    if (idx < 0 && this._queueEnded && delta > 0) return;
+    const base = idx < 0 ? (this._queueEnded ? flat.length : 0) : idx;
     const nextIdx = Math.max(0, Math.min(flat.length - 1, base + delta));
     this.setStandby(flat[nextIdx].item.id);
   }
@@ -1096,21 +1120,22 @@ export class LiveAudioPlayer {
     }
 
     this._lastGoMs = now;
-    await this.triggerCue(this.state.standbyItemId);
-    return { ok: true };
+    return this.triggerCue(this.state.standbyItemId);
   }
 
   async fadeAndGo(seconds = this.state.fadeDurationSec) {
     this.ensureStandby();
+    if (Date.now() - this._lastGoMs < GO_DEBOUNCE_MS) return { ok: false };
     const targetId = this.state.standbyItemId;
-    if (!targetId) return;
+    if (!targetId || ['loading', 'fading'].includes(this.state.status)) return { ok: false };
+    if (!this._checkCue(targetId)) return { ok: false };
     if (this.state.hasAudio && this.state.status === 'playing') {
-      await new Promise((resolve) => {
-        this.fadeOut(seconds, resolve);
-      });
+      const generation = this._generation;
+      const finished = await new Promise(resolve => this.fadeOut(seconds, resolve));
+      if (!finished || generation !== this._generation) return { ok: false };
     }
     this._lastGoMs = Date.now();
-    await this.triggerCue(targetId);
+    return this.triggerCue(targetId);
   }
 
   _buildSnapshot(entry, song, audioStatus) {
@@ -1141,7 +1166,43 @@ export class LiveAudioPlayer {
     };
   }
 
+  _checkCue(itemId) {
+    const item = this.store.getFlatItems().find(x => x.item.id === itemId)?.item;
+    if (!item) return false;
+    if (item.type !== 'song') return true;
+    const song = this.store.getSongById(item.songId);
+    const required = song && (song.audioFileName || this.store.project.assets.specs?.some(
+      spec => song.specIds?.includes(spec.id) && /backing|bkt|track|click/i.test(spec.name)));
+    if (song && (!required || this.getSongAudioStatus(song).playable)) return true;
+    this.state.error = 'ไม่พบไฟล์เสียงหรือเพลง • ' + (song?.title || itemId);
+    this.emit('structural');
+    return false;
+  }
+
   async triggerCue(itemId) {
+    if (['loading', 'fading'].includes(this.state.status) ||
+        (this.state.safeGoLock && this.state.hasAudio && this.state.status === 'playing')) {
+      return { ok: false, reason: 'playing_locked' };
+    }
+    if (!this._checkCue(itemId)) return { ok: false, reason: 'missing' };
+    const generation = ++this._generation;
+    ++this._preloadToken;
+    try {
+      await this._startCue(itemId, generation);
+      const ok = generation === this._generation && ['playing', 'live_cue'].includes(this.state.status);
+      if (ok && this.store.ui?.mode === 'show' && !this.state.showClockRunning) this.startShowClock();
+      return { ok };
+    } catch (error) {
+      if (generation === this._generation) {
+        this.stop();
+        this.state.error = error.message || 'Audio failed';
+        this.setStandby(itemId);
+      }
+      return { ok: false, reason: 'audio' };
+    }
+  }
+
+  async _startCue(itemId, generation) {
     const flat = this.store.getFlatItems();
     const entry = flat.find((x) => x.item.id === itemId);
     if (!entry) return;
@@ -1151,6 +1212,9 @@ export class LiveAudioPlayer {
     this.state.activeItemId = itemId;
     this.state.activeProjectId = this.store.project?.id || null;
     this.state.standbyItemId = this.getNextItemIdAfter(itemId);
+    this._queueEnded = !this.state.standbyItemId;
+    this.state.status = 'loading';
+    this.state.hasAudio = false;
 
     const { item } = entry;
     if (item.type === 'song') {
@@ -1163,7 +1227,8 @@ export class LiveAudioPlayer {
         this.state.activeSnapshot = this._buildSnapshot(entry, song, audioStatus);
 
         const canUsePreloaded =
-          this.standbyDeck.preloadedSongId === song.id &&
+          this.standbyDeck.preloadedFileKey === `${this._mediaRevision}|${song.id}|${audioStatus.source}|${audioStatus.fileName}` &&
+          !this.standbyDeck.audio?.error &&
           this.standbyDeck.objectUrl &&
           audioStatus.playable;
 
@@ -1180,13 +1245,19 @@ export class LiveAudioPlayer {
             // ignore
           }
           readyToPlay = true;
-        } else {
+        } else if (audioStatus.playable) {
+          this.emit('structural');
           const src = await this._resolveAudioSrcForSong(song);
+          if (generation !== this._generation) {
+            if (src?.isObjectUrl) URL.revokeObjectURL(src.url);
+            return;
+          }
+          if (!src || !targetDeck.audio) throw new Error('Audio unavailable');
           if (src && targetDeck.audio) {
             this._revokeDeckUrl(targetDeck);
             targetDeck.objectUrl = src.url;
             targetDeck.preloadedSongId = song.id;
-            targetDeck.preloadedFileKey = `${song.id}|${audioStatus.source}|${audioStatus.fileName}`;
+            targetDeck.preloadedFileKey = `${this._mediaRevision}|${song.id}|${audioStatus.source}|${audioStatus.fileName}`;
             targetDeck.audio.crossOrigin = src.isObjectUrl ? null : 'anonymous';
             targetDeck.audio.src = targetDeck.objectUrl;
             readyToPlay = true;
@@ -1196,6 +1267,7 @@ export class LiveAudioPlayer {
         if (readyToPlay && targetDeck.audio) {
           this._ensureAudioGraph();
           await this._resumeContext();
+          if (generation !== this._generation) return;
           this._applyEqToDeck(targetDeck, song.audioEq);
           this._applyTuneToDeck(targetDeck, song.audioTune);
           this.state.hasAudio = true;
@@ -1208,19 +1280,11 @@ export class LiveAudioPlayer {
           this._applyEffectiveVolume(true);
           this.emit('structural');
 
-          try {
-            await targetDeck.audio.play();
-            this.state.status = 'playing';
-            this._updateMediaSession(
-              this.state.activeSnapshot.title,
-              this.state.activeSnapshot.artistStr
-            );
-            this._updateMediaSessionState('playing');
-          } catch (err) {
-            this.state.status = 'paused';
-            this.state.error = err?.message || 'Unable to start audio';
-            this._updateMediaSessionState('paused');
-          }
+          await targetDeck.audio.play();
+          if (generation !== this._generation) return;
+          this.state.status = 'playing';
+          this._updateMediaSession(this.state.activeSnapshot.title, this.state.activeSnapshot.artistStr);
+          this._updateMediaSessionState('playing');
           this._preloadStandby();
           this.emit('structural');
           return;
@@ -1265,9 +1329,10 @@ export class LiveAudioPlayer {
   }
 
   togglePlayPause() {
+    if (['loading', 'fading', 'idle'].includes(this.state.status) && this.state.activeItemId) return;
+    const generation = this._generation;
     if (!this.state.activeItemId) {
-      this.goStandby();
-      return;
+      return this.goStandby();
     }
 
     if (this.state.hasAudio && this.audio) {
@@ -1277,9 +1342,10 @@ export class LiveAudioPlayer {
       this._applyEffectiveVolume(true);
       if (this.audio.paused || this.state.status === 'ended') {
         if (this.state.status === 'ended') this.audio.currentTime = 0;
-        this.audio
+        return this.audio
           .play()
           .then(() => {
+            if (generation !== this._generation) return;
             this.state.status = 'playing';
             this._updateMediaSessionState('playing');
             this.emit('structural');
@@ -1307,7 +1373,13 @@ export class LiveAudioPlayer {
   }
 
   stop() {
+    this._generation++;
+    const interrupted = this.state.status === 'loading' && this.state.activeItemId;
     this._stopInternal(true);
+    if (interrupted) {
+      this._queueEnded = false;
+      this.state.standbyItemId = interrupted;
+    }
     this._updateMediaSessionState('none');
     this.emit('structural');
   }
@@ -1338,15 +1410,17 @@ export class LiveAudioPlayer {
   fadeOut(seconds = this.state.fadeDurationSec, onDone = null) {
     if (!this.state.hasAudio || !this.audio || this.audio.paused) {
       this.stop();
-      if (onDone) onDone();
+      if (onDone) onDone(true);
       return;
     }
     this._cancelFade();
     const durSec = Math.max(0.25, Number(seconds) || 3);
+    this._fadeDone = onDone;
     this.state.status = 'fading';
     this.emit('structural');
 
     const finishFade = () => {
+      this._fadeDone = null;
       this._fadeTimer = null;
       this._fadeRaf = null;
       if (this.audio) {
@@ -1362,7 +1436,7 @@ export class LiveAudioPlayer {
       this.state.status = 'idle';
       this._updateMediaSessionState('none');
       this.emit('structural');
-      if (onDone) onDone();
+      if (onDone) onDone(true);
     };
 
     if (this._graphReady && this.ctx && this.activeDeck.trackGain) {
@@ -1460,6 +1534,8 @@ export class LiveAudioPlayer {
   }
 
   _cancelFade() {
+    this._fadeDone?.(false);
+    this._fadeDone = null;
     if (this._fadeTimer) {
       clearTimeout(this._fadeTimer);
       this._fadeTimer = null;

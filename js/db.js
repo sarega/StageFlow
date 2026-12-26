@@ -87,9 +87,9 @@ export async function dbPutProject(record) {
     const db = await openDB();
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_PROJECTS, 'readwrite');
-      const req = tx.objectStore(STORE_PROJECTS).put(record);
-      req.onsuccess = () => resolve(true);
-      req.onerror = () => reject(req.error);
+      tx.objectStore(STORE_PROJECTS).put(record);
+      tx.oncomplete = () => resolve(true);
+      tx.onabort = () => reject(tx.error);
     });
   } catch {
     return false;

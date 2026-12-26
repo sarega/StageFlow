@@ -8,7 +8,7 @@ import {
   dbCleanupOrphanAudioBlobs,
 } from './db.js';
 
-export const APP_VERSION = '2.1.0';
+export const APP_VERSION = '2.1.1';
 
 const STORAGE_KEY = 'stageflow_concert_project_v1';
 const PREFS_KEY = 'stageflow_prefs_v1';
@@ -352,7 +352,7 @@ export class ConcertStore {
     this.history = [];
     this.future = [];
     this.listeners = new Set();
-    this._saveTimer = null;
+    this.pendingWrites = 0;
   }
 
   _rebuildSongIndex() {
@@ -366,16 +366,20 @@ export class ConcertStore {
   async initDB() {
     const existing = await dbListProjects();
     if (existing.length === 0) {
-      await dbPutProject(deepClone(this.project));
+      await this._writeProject();
     } else {
       const prefs = this._loadPrefs();
       const targetId = prefs.activeProjectId || this.project.id;
       const found = existing.find((p) => p.id === targetId);
       if (found) {
-        this.project = found;
+        if (this._hasSnapshot && this.project.id === found.id && this.project.updatedAt > found.updatedAt) {
+          await this._writeProject();
+        } else {
+          this.project = found;
+        }
         this._rebuildSongIndex();
       } else {
-        await dbPutProject(deepClone(this.project));
+        await this._writeProject();
       }
     }
     this.savedProjects = await dbListProjects();
@@ -412,6 +416,7 @@ export class ConcertStore {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
+        if (parsed?.id && parsed.assets && parsed.sections && parsed.updatedAt) this._hasSnapshot = true;
         if (parsed && parsed.assets && parsed.sections) return parsed;
       }
     } catch {
@@ -468,15 +473,19 @@ export class ConcertStore {
     if (idx >= 0) {
       this.savedProjects[idx] = this.project;
     }
-    clearTimeout(this._saveTimer);
-    this._saveTimer = setTimeout(async () => {
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(this.project));
-      } catch {
-        // ignore quota errors
-      }
-      await dbPutProject(deepClone(this.project));
-    }, 300);
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(this.project)); } catch {}
+    this._writeProject();
+  }
+
+  async _writeProject(project = this.project) {
+    this.pendingWrites++;
+    try {
+      const ok = await dbPutProject(deepClone(project));
+      if (!ok) window.dispatchEvent(new Event('stageflow-save-error'));
+      return ok;
+    } finally {
+      this.pendingWrites--;
+    }
   }
 
   subscribe(fn) {
@@ -635,6 +644,7 @@ export class ConcertStore {
   async _activateProject(proj) {
     if (!proj.id) proj.id = uid('proj');
     proj.updatedAt = Date.now();
+    if (!await this._writeProject(proj)) throw Error("Project save failed");
     this.project = proj;
     this._rebuildSongIndex();
     this.history = [];
@@ -650,7 +660,6 @@ export class ConcertStore {
     } catch {
       // ignore
     }
-    await dbPutProject(deepClone(this.project));
     this.savedProjects = await dbListProjects();
     this._savePrefs();
     this.emit('all');

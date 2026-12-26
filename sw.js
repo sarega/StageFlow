@@ -1,10 +1,11 @@
-const CACHE_NAME = 'stageflow-v2.1.0-cache';
+const CACHE_NAME = 'stageflow-v2.1.1-cache';
 const APP_SHELL = [
   './',
   './index.html',
   './styles.css',
   './manifest.webmanifest',
   './js/app.js',
+  './js/backup.js',
   './js/store.js',
   './js/db.js',
   './js/aiffToWav.js',

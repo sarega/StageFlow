@@ -157,6 +157,7 @@
         <div class="brand-sub">
           <span class="live-dot off" id="conn-dot"></span>
           <span id="conn-text">Connecting...</span>
+          <span id="command-result" role="status"></span>
           <span>•</span>
           <span class="show-clock" id="show-clock">00:00:00</span>
         </div>
@@ -226,7 +227,8 @@
 
   <script>
     let state = null;
-    let stateReceivedAtMs = Date.now();
+    let stateReceivedAtMs = 0;
+    let connected = false;
     let roleFilter = 'all';
     let artistFilter = 'all';
     let remotePin = sessionStorage.getItem('sf_remote_pin') || '';
@@ -282,9 +284,8 @@
       const standby = cues.find(c => c.id === state.standbyItemId) || null;
 
       // ON AIR card
-      $('on-air-status').textContent = active
-        ? `🟢 ON AIR • ${(state.status || '').toUpperCase()}`
-        : '🟢 ON AIR';
+      const running = ['playing', 'live_cue', 'fading'].includes(state.status);
+      $('on-air-status').textContent = (running ? '🟢 ON AIR • ' : '') + (state.status || 'idle').toUpperCase();
       $('on-air-title').innerHTML = active
         ? `<span class="cue-num">${esc(active.badge)}</span>${esc(active.title)}`
         : 'รอเริ่มคิวโชว์...';
@@ -339,7 +340,7 @@
         }
         const cls = [
           'row',
-          c.id === state.activeItemId && state.status !== 'idle' ? 'is-on-air' : '',
+          c.id === state.activeItemId && ['playing', 'live_cue', 'fading'].includes(state.status) ? 'is-on-air' : '',
           c.id === state.standbyItemId ? 'is-standby' : '',
           c.type === 'mc' ? 'is-mc' : '',
         ].filter(Boolean).join(' ');
@@ -365,6 +366,12 @@
     }
 
     function updateTimers() {
+      if (!connected || Date.now() - stateReceivedAtMs > 5000) {
+        $('conn-dot').classList.add('off');
+        $('conn-text').textContent = 'OFFLINE • ข้อมูลค้าง';
+        $('on-air-status').textContent = '⚠ OFFLINE';
+        return;
+      }
       if (!state) return;
       const dtSec = (Date.now() - stateReceivedAtMs) / 1000;
       const showSec = (state.showElapsedSec || 0) + (state.showClockRunning ? dtSec : 0);
@@ -390,8 +397,17 @@
 
     async function sendCommand(action, itemId = null) {
       if (!remoteUnlocked || !remotePin) return;
+      const feedback = $('command-result');
+      if ((!connected || Date.now() - stateReceivedAtMs > 5000) && action !== 'stop') {
+        feedback.textContent = 'รอเชื่อมต่อใหม่';
+        return;
+      }
+      feedback.textContent = action + ' …';
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 14000);
       try {
         const res = await fetch('/api/command', {
+          signal: controller.signal,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pin: remotePin, action, itemId }),
@@ -402,7 +418,10 @@
           sessionStorage.removeItem('sf_remote_pin');
           updateRemoteUI();
         }
-      } catch {}
+        feedback.textContent = action + (res.ok ? ' ✓' : res.status === 409 ? ' • ไม่ทำงาน' : ' • ไม่ยืนยัน ตรวจที่ Mac');
+      } catch {
+        feedback.textContent = action + ' • ไม่ยืนยัน ตรวจที่ Mac';
+      } finally { clearTimeout(timer); }
     }
 
     // Events
@@ -468,29 +487,24 @@
 
     function connectSSE() {
       const es = new EventSource('/api/events');
-      es.onopen = () => {
-        $('conn-dot').classList.remove('off');
-        $('conn-text').textContent = 'LIVE';
-      };
       es.onmessage = (ev) => {
         try {
           state = JSON.parse(ev.data);
+          connected = true;
+          $('conn-dot').classList.remove('off');
+          $('conn-text').textContent = 'LIVE';
           stateReceivedAtMs = Date.now();
           renderAll();
         } catch {}
       };
       es.onerror = () => {
+        connected = false;
         $('conn-dot').classList.add('off');
         $('conn-text').textContent = 'Reconnecting...';
       };
     }
 
     updateRemoteUI();
-    fetch('/api/state').then(r => r.json()).then(d => {
-      state = d;
-      stateReceivedAtMs = Date.now();
-      renderAll();
-    }).catch(() => {});
     connectSSE();
     setInterval(updateTimers, 250);
   </script>

@@ -1,12 +1,13 @@
 {
   "name": "stageflow",
-  "version": "2.1.3",
+  "version": "2.1.4",
   "private": true,
   "type": "module",
   "description": "StageFlow — Concert Run-of-Show Cue-Sheet Organizer & Live Backing Track Player",
   "scripts": {
     "test": "node --test scripts/show-safety.test.mjs",
     "prepare:dist": "node scripts/prepare-dist.mjs",
+    "sign:macos": "bash scripts/sign-macos.sh",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",

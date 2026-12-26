@@ -3520,6 +3520,32 @@ button {
   }
 }
 
+.preloaded-pill.loading {
+  background: rgba(56, 189, 248, 0.16);
+  color: #0284c7;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+[data-theme="dark"] .preloaded-pill.loading {
+  color: #7dd3fc;
+}
+
+.preloaded-pill.error {
+  background: rgba(239, 68, 68, 0.16);
+  color: #dc2626;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  cursor: pointer;
+}
+
+[data-theme="dark"] .preloaded-pill.error {
+  color: #fca5a5;
+}
+
+.show-cue-box.standby.is-fade-locked {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+}
+
 /* ---- Native App Feel in Show Mode (No accidental text selection!) ---- */
 .app-shell.is-show-mode {
   user-select: none;

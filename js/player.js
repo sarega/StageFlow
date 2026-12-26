@@ -178,7 +178,11 @@ export class LiveAudioPlayer {
       activeProjectId: null,  // Project from which current cue was launched
       activeSnapshot: null,   // Cached { badge, title, meta } so mini-player stays intact anywhere
       standbyItemId: null,    // Next queued item ready for GO
-      standbyPreloaded: false,// Whether Standby audio file is preloaded in standby deck
+      standbyPreloaded: false,// Backwards-compatible boolean (true iff standbyPreloadState === 'ready')
+      standbyPreloadState: 'idle', // idle | loading | ready | error
+      standbyPreloadError: null,
+      fadeTargetItemId: null, // Locked target cue during Fade & GO
+      fadeTargetSnapshot: null, // Cached { badge, title } of locked Fade & GO target
       hasAudio: false,        // Whether ON AIR item has audio loaded
       status: 'idle',         // idle | loading | playing | paused | fading | ended | live_cue
       currentTime: 0,
@@ -199,6 +203,7 @@ export class LiveAudioPlayer {
 
     this._fadeTimer = null;
     this._fadeRaf = null;
+    this._fadeAndGoInFlight = false;
     this._liveTimer = null;
     this._liveTimerStartMs = 0;
     this._liveTimerOffsetSec = 0;
@@ -226,6 +231,8 @@ export class LiveAudioPlayer {
       objectUrl: null,
       preloadedSongId: null,
       preloadedFileKey: null,
+      preloadReady: false,
+      preloadCleanup: null,
       sourceNode: null,
       eqNodes: [],
       trackGain: null,
@@ -511,7 +518,22 @@ export class LiveAudioPlayer {
     audio.addEventListener('ended', () => {
       if (deck.index !== this.activeDeckIdx || !audio.ended || !this.state.hasAudio ||
           !['playing', 'fading'].includes(this.state.status)) return;
-      // CRITICAL LIVE-SHOW RULE: Auto-stop at end, NEVER auto-play next song!
+      // CRITICAL LIVE-SHOW RULE:
+      // 1) If a Fade & GO was actively fading out toward a locked target cue,
+      //    complete the fade cleanly so the locked transition proceeds deterministically without stuck lock.
+      // 2) Otherwise, auto-stop at end and NEVER auto-play the next song!
+      if (this.state.status === 'fading' && this.state.fadeTargetItemId && this._fadeDone) {
+        const done = this._fadeDone;
+        this._fadeDone = null;
+        this._clearFadeTimersOnly();
+        this.state.currentTime = 0;
+        this.state.status = 'idle';
+        this._applyEffectiveVolume(true);
+        this._updateMediaSessionState('none');
+        this.emit('structural');
+        done(true);
+        return;
+      }
       this._cancelFade();
       this.state.status = 'ended';
       this.state.currentTime = this.state.duration;
@@ -523,6 +545,9 @@ export class LiveAudioPlayer {
       if (deck.index !== this.activeDeckIdx || !audio.error || !this.state.hasAudio ||
           this.state.status === 'idle') return;
       this._cancelFade();
+      this._fadeAndGoInFlight = false;
+      this.state.fadeTargetItemId = null;
+      this.state.fadeTargetSnapshot = null;
       this.state.status = 'idle';
       this._generation++;
       this.state.error = 'Audio playback error';
@@ -581,6 +606,9 @@ export class LiveAudioPlayer {
         await this._scanFolder();
       }
       this.ensureStandby();
+      if (this.state.standbyItemId && this.state.standbyPreloadState !== 'ready') {
+        this._preloadStandby();
+      }
       this.emit('structural');
       return;
     }
@@ -600,6 +628,9 @@ export class LiveAudioPlayer {
       }
     }
     this.ensureStandby();
+    if (this.state.standbyItemId && this.state.standbyPreloadState !== 'ready') {
+      this._preloadStandby();
+    }
     this.emit('structural');
   }
 
@@ -1000,61 +1031,207 @@ export class LiveAudioPlayer {
     return null;
   }
 
-  // ---- Standby Deck Preloading (Zero-Latency GO) ----
+  // ---- Standby Deck Preloading (True Media Readiness: idle | loading | ready | error) ----
+
+  _clearDeckPreloadListeners(deck) {
+    if (deck?.preloadCleanup) {
+      try {
+        deck.preloadCleanup();
+      } catch {
+        // ignore
+      }
+      deck.preloadCleanup = null;
+    }
+  }
+
+  _setStandbyPreloadState(nextState, errorMsg = null) {
+    this.state.standbyPreloadState = nextState;
+    this.state.standbyPreloaded = nextState === 'ready';
+    this.state.standbyPreloadError = nextState === 'error' ? (errorMsg || 'Audio load error') : null;
+  }
+
+  retryStandbyPreload() {
+    const deck = this.standbyDeck;
+    if (deck) {
+      this._clearDeckPreloadListeners(deck);
+      deck.preloadedFileKey = null;
+      deck.preloadedSongId = null;
+      deck.preloadReady = false;
+      this._revokeDeckUrl(deck);
+    }
+    return this._preloadStandby();
+  }
 
   async _preloadStandby() {
     const token = ++this._preloadToken;
-    this.state.standbyPreloaded = false;
     const deck = this.standbyDeck;
-    if (!deck || !deck.audio || !this.state.standbyItemId) return;
+    this._clearDeckPreloadListeners(deck);
+    this._setStandbyPreloadState('idle', null);
+
+    if (!deck || !deck.audio || !this.state.standbyItemId) {
+      this.emit('standby');
+      return;
+    }
 
     const flat = this.store.getFlatItems();
     const entry = flat.find((x) => x.item.id === this.state.standbyItemId);
     if (!entry || entry.item.type !== 'song') {
       deck.preloadedSongId = null;
       deck.preloadedFileKey = null;
+      deck.preloadReady = false;
+      this.emit('standby');
       return;
     }
 
     const song = this.store.getSongById(entry.item.songId);
-    if (!song) return;
+    if (!song) {
+      this.emit('standby');
+      return;
+    }
     const status = this.getSongAudioStatus(song);
     if (!status.playable) {
       deck.preloadedSongId = null;
       deck.preloadedFileKey = null;
+      deck.preloadReady = false;
+      const required = Boolean(
+        song.audioFileName ||
+          this.store.project.assets.specs?.some(
+            (spec) => song.specIds?.includes(spec.id) && /backing|bkt|track|click/i.test(spec.name)
+          )
+      );
+      if (required) {
+        this._setStandbyPreloadState('error', `ไม่พบไฟล์เสียง: ${song.title}`);
+      }
+      this.emit('standby');
       return;
     }
 
     const fileKey = `${this._mediaRevision}|${song.id}|${status.source}|${status.fileName}`;
-    if (deck.preloadedFileKey === fileKey && deck.objectUrl) {
-      this.state.standbyPreloaded = true;
-      return;
+    const hasEventApi = typeof deck.audio.addEventListener === 'function';
+    const hasReadyState = typeof deck.audio.readyState === 'number';
+
+    if (deck.preloadedFileKey === fileKey && deck.objectUrl && !deck.audio.error) {
+      if (deck.preloadReady || (hasReadyState && deck.audio.readyState >= 3) || !hasEventApi) {
+        deck.preloadReady = true;
+        this._setStandbyPreloadState('ready', null);
+        this.emit('standby');
+        return;
+      }
     }
+
+    this._setStandbyPreloadState('loading', null);
+    this.emit('standby');
 
     try {
       const src = await this._resolveAudioSrcForSong(song);
-      if (token !== this._preloadToken || deck !== this.standbyDeck || !src) {
+      if (token !== this._preloadToken || deck !== this.standbyDeck) {
         if (src?.isObjectUrl) URL.revokeObjectURL(src.url);
         return;
       }
+      if (!src) {
+        deck.preloadedSongId = null;
+        deck.preloadedFileKey = null;
+        deck.preloadReady = false;
+        this._setStandbyPreloadState('error', `ไม่สามารถอ่านไฟล์เสียง: ${song.title}`);
+        this.emit('standby');
+        return;
+      }
+
       this._revokeDeckUrl(deck);
       deck.objectUrl = src.url;
       deck.preloadedSongId = song.id;
       deck.preloadedFileKey = fileKey;
+      deck.preloadReady = false;
+
+      const isStillCurrent = () =>
+        token === this._preloadToken &&
+        deck === this.standbyDeck &&
+        deck.preloadedFileKey === fileKey;
+
+      const markReady = () => {
+        if (!isStillCurrent()) return;
+        this._clearDeckPreloadListeners(deck);
+        deck.preloadReady = true;
+        this._setStandbyPreloadState('ready', null);
+        this.emit('standby');
+      };
+
+      const markError = (msg) => {
+        if (!isStillCurrent()) return;
+        this._clearDeckPreloadListeners(deck);
+        this._revokeDeckUrl(deck);
+        deck.preloadedSongId = null;
+        deck.preloadedFileKey = null;
+        deck.preloadReady = false;
+        this._setStandbyPreloadState('error', msg || `ไฟล์เสียงมีปัญหา: ${song.title}`);
+        this.emit('standby');
+      };
+
+      if (hasEventApi) {
+        const onCanPlay = () => {
+          // Verify actual media buffer readiness (never trust loadedmetadata alone)
+          if (typeof deck.audio.readyState === 'number' && deck.audio.readyState < 2) return;
+          markReady();
+        };
+        const onError = () => markError(`ไฟล์เสียงเสียหายหรือเล่นไม่ได้: ${song.title}`);
+        const timeoutId = setTimeout(() => {
+          if (typeof deck.audio.readyState === 'number' && deck.audio.readyState >= 3) {
+            markReady();
+          } else {
+            markError(`โหลดไฟล์เสียงไม่ทันเวลา: ${song.title}`);
+          }
+        }, 12000);
+
+        deck.audio.addEventListener('canplay', onCanPlay);
+        deck.audio.addEventListener('canplaythrough', onCanPlay);
+        deck.audio.addEventListener('error', onError);
+        deck.preloadCleanup = () => {
+          clearTimeout(timeoutId);
+          deck.audio.removeEventListener('canplay', onCanPlay);
+          deck.audio.removeEventListener('canplaythrough', onCanPlay);
+          deck.audio.removeEventListener('error', onError);
+        };
+      }
+
       deck.audio.pause();
       deck.audio.crossOrigin = src.isObjectUrl ? null : 'anonymous';
       deck.audio.src = deck.objectUrl;
       deck.audio.load();
-      this.state.standbyPreloaded = true;
-      this.emit('standby');
-    } catch {
+
+      // Already buffered/cached or bare headless mock without event API
+      if (!hasEventApi) {
+        if (!hasReadyState || deck.audio.readyState >= 3) {
+          markReady();
+        }
+      } else if (hasReadyState && deck.audio.readyState >= 3) {
+        markReady();
+      }
+    } catch (err) {
       if (token !== this._preloadToken) return;
+      this._clearDeckPreloadListeners(deck);
+      this._revokeDeckUrl(deck);
       deck.preloadedSongId = null;
       deck.preloadedFileKey = null;
+      deck.preloadReady = false;
+      this._setStandbyPreloadState('error', err?.message || `โหลดไฟล์เสียงไม่สำเร็จ: ${song.title}`);
+      this.emit('standby');
     }
   }
 
   // ---- Show Queue & Playback Controls ----
+
+  isFadeLocked() {
+    return Boolean(this._fadeAndGoInFlight || this.state.fadeTargetItemId);
+  }
+
+  _buildTargetSnapshot(itemId) {
+    const flat = this.store.getFlatItems();
+    const entry = flat.find((x) => x.item.id === itemId);
+    if (!entry) return null;
+    const song = entry.item.type === 'song' ? this.store.getSongById(entry.item.songId) : null;
+    const status = song ? this.getSongAudioStatus(song) : null;
+    return this._buildSnapshot(entry, song, status);
+  }
 
   isActivelyPlaying() {
     return (
@@ -1091,24 +1268,28 @@ export class LiveAudioPlayer {
   }
 
   setStandby(itemId) {
-    if (this.state.standbyItemId === itemId && !this._queueEnded) return;
+    if (this.isFadeLocked()) return false;
+    if (this.state.standbyItemId === itemId && !this._queueEnded) return true;
     this._queueEnded = false;
     this.state.standbyItemId = itemId;
     this._preloadStandby();
     this.emit('standby');
+    return true;
   }
 
   stepStandby(delta) {
+    if (this.isFadeLocked()) return false;
     const flat = this.store.getFlatItems();
-    if (!flat.length) return;
+    if (!flat.length) return false;
     const idx = flat.findIndex((x) => x.item.id === this.state.standbyItemId);
-    if (idx < 0 && this._queueEnded && delta > 0) return;
+    if (idx < 0 && this._queueEnded && delta > 0) return false;
     const base = idx < 0 ? (this._queueEnded ? flat.length : 0) : idx;
     const nextIdx = Math.max(0, Math.min(flat.length - 1, base + delta));
-    this.setStandby(flat[nextIdx].item.id);
+    return this.setStandby(flat[nextIdx].item.id);
   }
 
   async goStandby({ force = false } = {}) {
+    if (this.isFadeLocked()) return { ok: false, reason: 'fading' };
     const now = Date.now();
     if (!force && now - this._lastGoMs < GO_DEBOUNCE_MS) {
       return { ok: false, reason: 'debounced' };
@@ -1125,18 +1306,50 @@ export class LiveAudioPlayer {
   }
 
   async fadeAndGo(seconds = this.state.fadeDurationSec) {
-    this.ensureStandby();
-    if (Date.now() - this._lastGoMs < GO_DEBOUNCE_MS) return { ok: false };
-    const targetId = this.state.standbyItemId;
-    if (!targetId || ['loading', 'fading'].includes(this.state.status)) return { ok: false };
-    if (!this._checkCue(targetId)) return { ok: false };
-    if (this.state.hasAudio && this.state.status === 'playing') {
-      const generation = this._generation;
-      const finished = await new Promise(resolve => this.fadeOut(seconds, resolve));
-      if (!finished || generation !== this._generation) return { ok: false };
+    if (this.isFadeLocked() || ['loading', 'fading'].includes(this.state.status)) {
+      return { ok: false, reason: 'fading' };
     }
-    this._lastGoMs = Date.now();
-    return this.triggerCue(targetId);
+    this.ensureStandby();
+    if (Date.now() - this._lastGoMs < GO_DEBOUNCE_MS) return { ok: false, reason: 'debounced' };
+    const targetId = this.state.standbyItemId;
+    if (!targetId) return { ok: false, reason: 'empty' };
+    if (!this._checkCue(targetId)) return { ok: false, reason: 'missing' };
+
+    // Safety: If target cue had a preload error, keep the currently playing song intact!
+    if (this.state.standbyPreloadState === 'error') {
+      this.state.error = this.state.standbyPreloadError || 'ไฟล์เสียงเพลงถัดไปไม่พร้อมเล่น';
+      this.emit('structural');
+      return { ok: false, reason: 'preload_error' };
+    }
+
+    // Lock target cue for the entire Fade & GO transition
+    this._fadeAndGoInFlight = true;
+    this.state.fadeTargetItemId = targetId;
+    this.state.fadeTargetSnapshot = this._buildTargetSnapshot(targetId);
+    this.state.standbyItemId = targetId;
+
+    const generation = this._generation;
+    try {
+      if (this.state.hasAudio && this.state.status === 'playing') {
+        const finished = await new Promise((resolve) => this.fadeOut(seconds, resolve));
+        if (!finished || generation !== this._generation) {
+          return { ok: false, reason: 'cancelled' };
+        }
+      }
+      if (generation !== this._generation) {
+        return { ok: false, reason: 'cancelled' };
+      }
+      this._lastGoMs = Date.now();
+      // Release fade lock right before triggering the locked target cue
+      this._fadeAndGoInFlight = false;
+      this.state.fadeTargetItemId = null;
+      this.state.fadeTargetSnapshot = null;
+      return await this.triggerCue(targetId);
+    } finally {
+      this._fadeAndGoInFlight = false;
+      this.state.fadeTargetItemId = null;
+      this.state.fadeTargetSnapshot = null;
+    }
   }
 
   _buildSnapshot(entry, song, audioStatus) {
@@ -1181,7 +1394,8 @@ export class LiveAudioPlayer {
   }
 
   async triggerCue(itemId) {
-    if (['loading', 'fading'].includes(this.state.status) ||
+    if (this.isFadeLocked() ||
+        ['loading', 'fading'].includes(this.state.status) ||
         (this.state.safeGoLock && this.state.hasAudio && this.state.status === 'playing')) {
       return { ok: false, reason: 'playing_locked' };
     }
@@ -1227,17 +1441,25 @@ export class LiveAudioPlayer {
         const audioStatus = this.getSongAudioStatus(song);
         this.state.activeSnapshot = this._buildSnapshot(entry, song, audioStatus);
 
+        const hasEventApi = typeof this.standbyDeck.audio?.addEventListener === 'function';
+        const standbyTrulyReady =
+          this.standbyDeck.preloadReady ||
+          (typeof this.standbyDeck.audio?.readyState === 'number' && this.standbyDeck.audio.readyState >= 3) ||
+          !hasEventApi;
+
         const canUsePreloaded =
           this.standbyDeck.preloadedFileKey === `${this._mediaRevision}|${song.id}|${audioStatus.source}|${audioStatus.fileName}` &&
           !this.standbyDeck.audio?.error &&
           this.standbyDeck.objectUrl &&
-          audioStatus.playable;
+          audioStatus.playable &&
+          standbyTrulyReady;
 
         let targetDeck = this.activeDeck;
         let readyToPlay = false;
 
         if (canUsePreloaded) {
           // Instant deck swap! Zero disk I/O delay!
+          this._clearDeckPreloadListeners(this.standbyDeck);
           this.activeDeckIdx = 1 - this.activeDeckIdx;
           targetDeck = this.activeDeck;
           try {
@@ -1375,11 +1597,19 @@ export class LiveAudioPlayer {
 
   stop() {
     this._generation++;
+    ++this._preloadToken;
     const interrupted = this.state.status === 'loading' && this.state.activeItemId;
+    const lockedTarget = this.state.fadeTargetItemId;
+    this._fadeAndGoInFlight = false;
+    this.state.fadeTargetItemId = null;
+    this.state.fadeTargetSnapshot = null;
     this._stopInternal(true);
     if (interrupted) {
       this._queueEnded = false;
       this.state.standbyItemId = interrupted;
+    } else if (lockedTarget) {
+      this._queueEnded = false;
+      this.state.standbyItemId = lockedTarget;
     }
     this._updateMediaSessionState('none');
     this.emit('structural');
@@ -1389,6 +1619,7 @@ export class LiveAudioPlayer {
     this._cancelFade();
     this._stopLiveTimer();
     for (const deck of this.decks) {
+      if (resetPosition) this._clearDeckPreloadListeners(deck);
       if (deck.audio) {
         deck.audio.pause();
         if (resetPosition && deck.index === this.activeDeckIdx) {
@@ -1534,9 +1765,7 @@ export class LiveAudioPlayer {
     }
   }
 
-  _cancelFade() {
-    this._fadeDone?.(false);
-    this._fadeDone = null;
+  _clearFadeTimersOnly() {
     if (this._fadeTimer) {
       clearTimeout(this._fadeTimer);
       this._fadeTimer = null;
@@ -1550,6 +1779,13 @@ export class LiveAudioPlayer {
       this.activeDeck.trackGain.gain.cancelScheduledValues(now);
       this.activeDeck.trackGain.gain.setValueAtTime(this.state.songVolume, now);
     }
+  }
+
+  _cancelFade() {
+    const done = this._fadeDone;
+    this._fadeDone = null;
+    this._clearFadeTimersOnly();
+    if (done) done(false);
   }
 
   _startLiveTimer(offsetSec = 0) {
@@ -1608,11 +1844,15 @@ export class LiveAudioPlayer {
   }
 
   _revokeDeckUrl(deck) {
-    if (deck?.objectUrl) {
-      if (deck.objectUrl.startsWith('blob:')) {
-        URL.revokeObjectURL(deck.objectUrl);
+    if (deck) {
+      this._clearDeckPreloadListeners(deck);
+      deck.preloadReady = false;
+      if (deck.objectUrl) {
+        if (deck.objectUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(deck.objectUrl);
+        }
+        deck.objectUrl = null;
       }
-      deck.objectUrl = null;
     }
   }
 }

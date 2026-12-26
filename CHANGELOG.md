@@ -2,6 +2,22 @@
 
 All notable changes to **StageFlow — Concert Run-of-Show Organizer & Live Cue Player** are documented in this file.
 
+## [2.1.4] - 2026-12-26
+### Fixed
+- **P0-01 Fade & GO Target Consistency (`js/player.js`, `js/app.js`, `remote.html`, `styles.css`):**
+  - Locked the target cue throughout `Fade & GO` across all input channels (Arrow keys, mouse clicks, double-click, keyboard shortcuts, Wireless Remote, and programmatic calls).
+  - Displayed `FADING → [Target Cue]` and `LOCKED TARGET` clearly on Mac Show Console, Player Dock, and Wireless Remote Monitor.
+  - Prevented duplicate `Fade & GO` re-entry, prioritized `STOP` / Emergency Panic to cancel pending transitions immediately, handled natural active audio ending deterministically during fade, and guaranteed lock release on every exit path.
+- **P0-02 True Audio Preload Readiness (`js/player.js`, `js/app.js`, `styles.css`):**
+  - Replaced premature `standbyPreloaded = true` with true media readiness states (`idle`, `loading`, `ready`, `error`) verified via `canplay`/`canplaythrough` and `HTMLMediaElement.readyState` (never `loadedmetadata` alone).
+  - Prevented stale async preload completions, cleaned up event listeners/timers, revoked unused `blob:` URLs, and fixed boot-time preload sync after `player.init()`.
+  - Blocked `Fade & GO` before fading active audio if the target track fails preload, kept the current song playing, and added one-click `ERROR • Retry` recovery.
+- **P1-01 Standby UI Synchronization (`js/app.js`):**
+  - Unified `isItemOnAir()` across full canvas renders and in-place Standby DOM patching so `ended` and `idle` cues (including the final song after completion) can be reselected as Standby with `NEXT` highlight intact.
+  - Dynamically created/updated/removed `.btn-fade-go` inside `patchStandbyInPlace()` when Standby transitions between `null` and a valid cue without rebuilding the table DOM.
+- **P1-02 macOS Code Signing (`scripts/sign-macos.sh`, `package.json`):**
+  - Added repeatable macOS post-build signing script (`npm run sign:macos`) that seals bundle resources cleanly and verifies via `codesign --verify --deep --strict --verbose=2`.
+
 ## [2.1.3] - 2026-12-26
 ### Fixed
 - Targeted `.table-scroll-wrap` (instead of `#canvas-pane` which has `overflow: hidden`) in `scrollCueRowIntoComfortZone` so Arrow Up/Down and GO smoothly scroll the cue table into view.

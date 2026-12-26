@@ -285,7 +285,11 @@
 
       // ON AIR card
       const running = ['playing', 'live_cue', 'fading'].includes(state.status);
-      $('on-air-status').textContent = (running ? '🟢 ON AIR • ' : '') + (state.status || 'idle').toUpperCase();
+      if (state.status === 'fading' && state.fadeTargetTitle) {
+        $('on-air-status').textContent = `🟡 FADING → ${state.fadeTargetTitle}`;
+      } else {
+        $('on-air-status').textContent = (running ? '🟢 ON AIR • ' : '') + (state.status || 'idle').toUpperCase();
+      }
       $('on-air-title').innerHTML = active
         ? `<span class="cue-num">${esc(active.badge)}</span>${esc(active.title)}`
         : 'รอเริ่มคิวโชว์...';

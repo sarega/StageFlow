@@ -118,6 +118,11 @@ function buildLiveBroadcastPayload() {
     artists: (project.assets.artists || []).map((a) => a.name),
     activeItemId: player.state.activeItemId,
     standbyItemId: player.state.standbyItemId,
+    fadeTargetItemId: player.state.fadeTargetItemId,
+    fadeTargetTitle: player.state.fadeTargetSnapshot
+      ? `${player.state.fadeTargetSnapshot.badge} ${player.state.fadeTargetSnapshot.title}`
+      : '',
+    standbyPreloadState: player.state.standbyPreloadState,
     status: player.state.status,
     currentTime: player.state.currentTime,
     duration: player.state.duration,
@@ -853,6 +858,25 @@ function itemMatchesRoleAndSearch(item, song, ui, artistMap, musicianMap, specMa
   return false;
 }
 
+function isItemOnAir(itemId) {
+  if (!itemId || player.state.activeItemId !== itemId) return false;
+  return ['loading', 'playing', 'paused', 'fading', 'live_cue'].includes(player.state.status);
+}
+
+function renderStandbyPreloadPillHtml(t) {
+  const st = player.state.standbyPreloadState;
+  if (st === 'ready') {
+    return `<span class="preloaded-pill ready">${esc(t('standbyReadyBadge'))}</span>`;
+  }
+  if (st === 'loading') {
+    return `<span class="preloaded-pill loading">LOADING...</span>`;
+  }
+  if (st === 'error') {
+    return `<button type="button" class="preloaded-pill error" data-action="retry-standby-preload" title="${esc(player.state.standbyPreloadError || '')}">ERROR • Retry</button>`;
+  }
+  return '';
+}
+
 function getScheduleVarianceBadge(activeSummary, t) {
   if (!activeSummary || activeSummary.startOffsetSec === null || activeSummary.startOffsetSec === undefined) {
     return '';
@@ -913,6 +937,10 @@ function renderCanvas(t, computed) {
   const nowClockStr = new Date().toLocaleTimeString('en-GB', { hour12: false });
   const varianceHtml = getScheduleVarianceBadge(activeSummary, t);
   const isPlayingAudio = player.state.hasAudio && player.state.status === 'playing';
+  const isFadingToTarget = player.state.status === 'fading' && Boolean(player.state.fadeTargetSnapshot);
+  const fadeTargetLabel = isFadingToTarget
+    ? `FADING → ${player.state.fadeTargetSnapshot.badge} ${player.state.fadeTargetSnapshot.title}`
+    : '';
 
   const showBannerHtml = isShowMode
     ? `
@@ -930,7 +958,7 @@ function renderCanvas(t, computed) {
 
         <div class="show-cue-box on-air">
           <div class="show-cue-label-row">
-            <span class="show-cue-label">● ${esc(t('onAirLabel'))}</span>
+            <span class="show-cue-label">${isFadingToTarget ? `● ${esc(fadeTargetLabel)}` : `● ${esc(t('onAirLabel'))}`}</span>
             <div style="display:flex;align-items:center;gap:5px;">
               <button type="button" class="btn-mini-eq ${liveServer.running ? 'live-on' : ''}" data-action="open-live-monitor" title="${esc(t('liveMonitorTitle'))}">
                 ${icon('radio', 12)} ${esc(t('liveMonitorBtn'))}${liveServer.running ? ` • ${liveServer.clients}` : ''}
@@ -946,22 +974,22 @@ function renderCanvas(t, computed) {
           <div class="show-cue-meta">${activeSummary ? esc(activeSummary.meta || t('liveCueBadge')) : ''}</div>
         </div>
 
-        <div class="show-cue-box standby">
+        <div class="show-cue-box standby ${isFadingToTarget ? 'is-fade-locked' : ''}">
           <div class="show-cue-label-row">
-            <span class="show-cue-label">◎ ${esc(t('standbyLabel'))}</span>
-            ${player.state.standbyPreloaded ? `<span class="preloaded-pill">${esc(t('standbyReadyBadge'))}</span>` : ''}
+            <span class="show-cue-label">◎ ${isFadingToTarget ? 'LOCKED TARGET' : esc(t('standbyLabel'))}</span>
+            ${renderStandbyPreloadPillHtml(t)}
           </div>
           <div class="show-cue-title">${standbySummary ? `${esc(standbySummary.badge)} ${esc(standbySummary.title)}` : '—'}</div>
           <div class="show-cue-meta">${standbySummary ? esc(standbySummary.meta) : ''}</div>
         </div>
 
         <div class="show-go-stack">
-          <button class="btn-go-live ${isPlayingAudio && player.state.safeGoLock ? 'is-locked' : ''}" data-action="player-go" ${!standbySummary ? 'disabled' : ''}>
+          <button class="btn-go-live ${(isPlayingAudio && player.state.safeGoLock) || player.isFadeLocked() ? 'is-locked' : ''}" data-action="player-go" ${!standbySummary || player.isFadeLocked() ? 'disabled' : ''}>
             <span class="go-main-text">${icon('play', 15)} ${esc(t('goBtn'))}</span>
             <span class="go-sub-text">${standbySummary ? esc(standbySummary.badge) : ''}</span>
           </button>
           ${
-            isPlayingAudio && standbySummary
+            isPlayingAudio && standbySummary && !player.isFadeLocked()
               ? `<button class="btn-fade-go" data-action="player-fade-go" title="${esc(t('fadeAndGoBtn'))}">${esc(t('fadeAndGoBtn'))} (${player.state.fadeDurationSec}s)</button>`
               : ''
           }
@@ -1041,7 +1069,7 @@ function renderCanvas(t, computed) {
                 const meta = flatMap.get(item.id);
                 const clock = addSecondsToClock(project.meta.startTime, meta.startOffsetSec);
                 const isSelected = !isShowMode && ui.selectedItemIds.has(item.id);
-                const isOnAir = player.state.activeItemId === item.id && ['playing','live_cue','fading'].includes(player.state.status);
+                const isOnAir = isItemOnAir(item.id);
                 const isStandby = player.state.standbyItemId === item.id;
                 const rowStateClass = isOnAir ? 'is-on-air' : isStandby ? 'is-standby' : '';
 
@@ -1664,9 +1692,14 @@ function renderPlayerDock(t = createTranslator(store.ui.lang), computed = null) 
   const activeSong = ps.activeSongId ? store.getSongById(ps.activeSongId) : null;
   const eqActive = activeSong ? hasActiveEqModification(activeSong.audioEq) : false;
 
+  const fadeTargetPill =
+    ps.status === 'fading' && ps.fadeTargetSnapshot
+      ? `FADING → ${esc(ps.fadeTargetSnapshot.badge)} ${esc(ps.fadeTargetSnapshot.title)}`
+      : 'FADING...';
+
   const statusTag =
     ps.status === 'fading'
-      ? '<span class="live-pill standby">FADING...</span>'
+      ? `<span class="live-pill standby">${fadeTargetPill}</span>`
       : ps.status === 'playing'
       ? '<span class="live-pill on-air">PLAYING</span>'
       : ps.status === 'live_cue'
@@ -3547,6 +3580,10 @@ document.addEventListener('click', async (e) => {
       }
       break;
     }
+    case 'retry-standby-preload':
+      player.retryStandbyPreload();
+      if (btn.blur) btn.blur();
+      break;
     case 'set-standby-item':
       player.setStandby(btn.dataset.itemId);
       break;
@@ -4222,50 +4259,45 @@ function scrollCueRowIntoComfortZone(row, { preferInstant = false } = {}) {
 }
 
 // Zero-rebuild in-place DOM patch when Standby changes (ArrowUp/ArrowDown/Row Click/Preload).
-// Eliminates innerHTML rebuilds, flicker, and scroll bounce completely!
+// Uses the exact same isItemOnAir() rule as renderCanvas() and keeps Fade & GO synchronized!
 function patchStandbyInPlace(prevStandbyId, nextStandbyId, { shouldScroll = false } = {}) {
   const isShowMode = store.ui.mode === 'show';
 
-  // 1. Update old Standby row in place
-  if (prevStandbyId && prevStandbyId !== nextStandbyId) {
-    const oldRow = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(prevStandbyId)}"]`);
-    if (oldRow) {
-      oldRow.classList.remove('is-standby');
-      const oldPill = oldRow.querySelector('.live-pill.standby');
-      if (oldPill) oldPill.remove();
-    }
-  }
+  // 1. Clear ALL existing Standby highlights/pills (prevents duplicate NEXT highlights in any edge case)
+  elCanvas.querySelectorAll('tr.cue-row.is-standby').forEach((r) => r.classList.remove('is-standby'));
+  elCanvas.querySelectorAll('tr.cue-row .live-pill.standby').forEach((p) => p.remove());
 
-  // 2. Update new Standby row in place
+  // 2. Apply Standby highlight & NEXT pill to the new row (using unified isItemOnAir rule!)
   let newRow = null;
   if (nextStandbyId) {
     newRow = elCanvas.querySelector(`tr.cue-row[data-item-id="${CSS.escape(nextStandbyId)}"]`);
-    if (newRow) {
-      const isOnAir = player.state.activeItemId === nextStandbyId && player.state.status !== 'idle';
-      if (!isOnAir) {
-        newRow.classList.add('is-standby');
-        if (isShowMode && !newRow.querySelector('.live-pill.standby')) {
-          const wrap = newRow.querySelector('.cell-no-wrap');
-          if (wrap) {
-            const pill = document.createElement('span');
-            pill.className = 'live-pill standby';
-            pill.textContent = 'NEXT';
-            const clockEl = wrap.querySelector('.cue-clock');
-            if (clockEl) wrap.insertBefore(pill, clockEl);
-            else wrap.appendChild(pill);
-          }
+    if (newRow && !isItemOnAir(nextStandbyId)) {
+      newRow.classList.add('is-standby');
+      if (isShowMode) {
+        const wrap = newRow.querySelector('.cell-no-wrap');
+        if (wrap) {
+          const pill = document.createElement('span');
+          pill.className = 'live-pill standby';
+          pill.textContent = 'NEXT';
+          const clockEl = wrap.querySelector('.cue-clock');
+          if (clockEl) wrap.insertBefore(pill, clockEl);
+          else wrap.appendChild(pill);
         }
       }
     }
   }
 
-  // 3. Patch Show Console STANDBY card + GO button in place (if in Show Mode)
+  // 3. Patch Show Console STANDBY card + Preload status + GO + Fade & GO buttons in place
   const banner = document.getElementById('show-console-banner');
   if (banner) {
     const t = createTranslator(store.ui.lang);
     const standbySummary = getItemSummary(nextStandbyId);
+    const isPlayingAudio = player.state.hasAudio && player.state.status === 'playing';
+    const isLocked = player.isFadeLocked();
+
     const standbyBox = banner.querySelector('.show-cue-box.standby');
     if (standbyBox) {
+      standbyBox.classList.toggle('is-fade-locked', isLocked);
       const titleEl = standbyBox.querySelector('.show-cue-title');
       const metaEl = standbyBox.querySelector('.show-cue-meta');
       const labelRow = standbyBox.querySelector('.show-cue-label-row');
@@ -4276,31 +4308,43 @@ function patchStandbyInPlace(prevStandbyId, nextStandbyId, { shouldScroll = fals
         metaEl.textContent = standbySummary ? standbySummary.meta : '';
       }
       if (labelRow) {
-        let prePill = labelRow.querySelector('.preloaded-pill');
-        if (player.state.standbyPreloaded) {
-          if (!prePill) {
-            prePill = document.createElement('span');
-            prePill.className = 'preloaded-pill';
-            prePill.textContent = t('standbyReadyBadge');
-            labelRow.appendChild(prePill);
-          }
-        } else if (prePill) {
-          prePill.remove();
-        }
+        labelRow.querySelectorAll('.preloaded-pill').forEach((el) => el.remove());
+        const pillHtml = renderStandbyPreloadPillHtml(t);
+        if (pillHtml) labelRow.insertAdjacentHTML('beforeend', pillHtml);
       }
     }
-    const goBtn = banner.querySelector('.btn-go-live');
-    if (goBtn) {
-      goBtn.disabled = !standbySummary;
-      const sub = goBtn.querySelector('.go-sub-text');
-      if (sub) sub.textContent = standbySummary ? standbySummary.badge : '';
+
+    const goStack = banner.querySelector('.show-go-stack');
+    if (goStack) {
+      const goBtn = goStack.querySelector('.btn-go-live');
+      if (goBtn) {
+        goBtn.disabled = !standbySummary || isLocked;
+        goBtn.classList.toggle('is-locked', (isPlayingAudio && player.state.safeGoLock) || isLocked);
+        const sub = goBtn.querySelector('.go-sub-text');
+        if (sub) sub.textContent = standbySummary ? standbySummary.badge : '';
+      }
+
+      const shouldShowFadeGo = isPlayingAudio && Boolean(standbySummary) && !isLocked;
+      let fadeGoBtn = goStack.querySelector('.btn-fade-go');
+      if (shouldShowFadeGo) {
+        if (!fadeGoBtn) {
+          fadeGoBtn = document.createElement('button');
+          fadeGoBtn.className = 'btn-fade-go';
+          fadeGoBtn.dataset.action = 'player-fade-go';
+          goStack.appendChild(fadeGoBtn);
+        }
+        fadeGoBtn.title = t('fadeAndGoBtn');
+        fadeGoBtn.textContent = `${t('fadeAndGoBtn')} (${player.state.fadeDurationSec}s)`;
+      } else if (fadeGoBtn) {
+        fadeGoBtn.remove();
+      }
     }
   }
 
   // 4. Patch Player Dock Next/GO button disabled state
   const dockGoBtn = elPlayerDock?.querySelector('[data-action="player-go"]');
   if (dockGoBtn) {
-    dockGoBtn.disabled = !nextStandbyId;
+    dockGoBtn.disabled = !nextStandbyId || player.isFadeLocked();
   }
 
   // 5. Smooth comfort-zone scroll ONLY when standby actually moved
@@ -4424,8 +4468,7 @@ if (isTauriRuntime() && window.__TAURI__?.event?.listen) {
         }
         case 'set_standby':
           if (store.getFlatItems().some(x => x.item.id === item_id)) {
-            player.setStandby(item_id);
-            ok = true;
+            ok = Boolean(player.setStandby(item_id));
           }
       }
     } finally {
